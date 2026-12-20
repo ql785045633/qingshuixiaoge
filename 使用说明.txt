@@ -1,0 +1,26 @@
+荃鼎 CAD 预览原型（Tauri 2 + React + Rust，免费开源方案）
+
+
+1. 安装包：GitHub Actions 在线编译后下载 Artifacts 里的
+quanding-cad-preview-windows，解压运行 NSIS 安装程序。
+2. 打开软件后点上方「示例 STP / 示例 DWG / 示例 DXF」先看效果；
+再把你自己的 STP、DWG、DXF 文件拖进窗口，或点「打开文件」选择。
+
+
+- STP/IGES 三维：旋转、缩放、平移、零件显隐与高亮、边线/线框、
+自动旋转、两点测距（mm）。
+- DWG/DXF 图纸：图层开关、深/浅背景、适应窗口；
+DWG 可把转换后的 DXF 保存出来。
+- 全部在本机离线解析，文件不上传。
+
+
+- DWG 只显示模型空间，图纸空间/布局/图框不显示；线型画成实线；
+标注以线性为主。拿真实图纸测：中文文字、填充、标注、图块是否正常。
+- STP 是网格预览，没有 PMI/公差标注；超大装配体打开会慢。
+- 测距是网格表面两点距离，精度取决于剖分密度。
+
+
+桌面壳 Tauri 2（Rust 后端）+ React；
+STP 用 OpenCascade WASM (occt-import-js, LGPL) + three.js (MIT)；
+DWG 用 LibreDWG WASM (GPL-3.0) 转 DXF + dxf-viewer (MPL-2.0)。
+公司内部使用无授权费用；对外分发前需评估 GPL，或更换 DWG 转换层。
