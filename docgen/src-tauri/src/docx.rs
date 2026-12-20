@@ -368,7 +368,7 @@ behindDoc=\"0\" locked=\"0\" layoutInCell=\"1\" allowOverlap=\"1\">\
 </a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>",
             251660000 + id, emu(x), emu(y), emu(w), emu(h), 6000 + id, id, emu(w), emu(h), text_box_sz(text, if fill == "FFFFFF" { 18 } else { 22 }))
     };
-    let connector = |x1: f64, y1: f64, x2: f64, y2: f64, color: &str, arrow: bool| -> String {
+    let connector = |x1: f64, y1: f64, x2: f64, y2: f64, color: &str, show_arrow: bool| -> String {
         // 细矩形作线 + 三角作箭头，兼容 Word/WPS/LibreOffice
         let vertical = (x2 - x1).abs() < (y2 - y1).abs();
         let (lx, ly, lw, lh) = if vertical {
@@ -409,7 +409,7 @@ behindDoc=\"0\" locked=\"0\" layoutInCell=\"1\" allowOverlap=\"1\"><wp:simplePos
 <wps:txbx><w:txbxContent><w:p/></w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp>\
 </a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>",
             emu(ax), emu(ay), emu(9.0), emu(9.0), emu(9.0), emu(9.0));
-        if arrow { format!("{line}{arrow}") } else { line }
+        if show_arrow { format!("{line}{arrow}") } else { line }
     };
     // 预计算每个节点位置（大小/偏移自由调整，判断可关联到任意工序）
     let mut placed: Vec<(f64, f64, f64, f64)> = Vec::new(); // top,h,w,cx (pt,已缩放)

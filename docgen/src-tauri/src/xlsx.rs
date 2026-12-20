@@ -207,8 +207,8 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
     let fsz = blk.font_size.unwrap_or(11.0);
     let styles = format!("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
 <styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
-<fonts count=\"2\"><font><sz val=\"11\"/><name val=\"MiSans\"/></font>\
-<font><b/><sz val=\"11\"/><name val=\"MiSans\"/></font></fonts>\
+<fonts count=\"2\"><font><sz val=\"{fsz}\"/><name val=\"{ffont}\"/></font>\
+<font><b/><sz val=\"{fsz}\"/><name val=\"{ffont}\"/></font></fonts>\
 <fills count=\"3\"><fill><patternFill patternType=\"none\"/></fill>\
 <fill><patternFill patternType=\"gray125\"/></fill>\
 <fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFDCE9F5\"/></patternFill></fill></fills>\
@@ -217,7 +217,7 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
 <top style=\"thin\"><color rgb=\"FFB9C6D6\"/></top><bottom style=\"thin\"><color rgb=\"FFB9C6D6\"/></bottom></border></borders>\
 <cellXfs count=\"3\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/>\
 <xf numFmtId=\"0\" fontId=\"1\" fillId=\"2\" borderId=\"1\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\"/>\
-<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"1\" applyBorder=\"1\"/></cellXfs></styleSheet>";
+<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"1\" applyBorder=\"1\"/></cellXfs></styleSheet>");
     let content_types = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
 <Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
 <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
@@ -357,6 +357,8 @@ pub fn import_xlsx(path: &std::path::Path) -> Result<Block, String> {
         row_heights: Some(row_heights),
         table_width: None,
         sheet_name: Some(sheet_name),
+        font_family: None,
+        font_size: None,
     })
 }
 
