@@ -24,6 +24,9 @@ export interface Block {
   tableWidth?: number;
   /** sheet 专用：工作表名 */
   sheetName?: string;
+  /** sheet/table 字体与字号(pt) */
+  fontFamily?: string;
+  fontSize?: number;
 }
 
 export interface PageSettings {

@@ -33,6 +33,10 @@ pub struct Block {
     pub table_width: Option<f64>,
     #[serde(default)]
     pub sheet_name: Option<String>,
+    #[serde(default)]
+    pub font_family: Option<String>,
+    #[serde(default)]
+    pub font_size: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -287,7 +291,16 @@ fn data_table(blk: &Block, rows: &[Vec<String>], st: &PageSettings) -> String {
                 } else {
                     line.to_string()
                 };
-                paras.push_str(&para(None, &content, ""));
+                if blk.font_family.is_some() || blk.font_size.is_some() {
+                    let ff = blk.font_family.clone().unwrap_or_else(|| "MiSans".to_string());
+                    let sz = (blk.font_size.unwrap_or(11.0) * 2.0) as i64;
+                    let bold = if header { "<w:b/>" } else { "" };
+                    paras.push_str(&format!(
+                        "<w:p><w:r><w:rPr><w:rFonts w:ascii=\"{ff}\" w:eastAsia=\"{ff}\" w:hAnsi=\"{ff}\"/>{bold}<w:sz w:val=\"{sz}\"/><w:szCs w:val=\"{sz}\"/></w:rPr><w:t xml:space=\"preserve\">{}</w:t></w:r></w:p>",
+                        esc(line)));
+                } else {
+                    paras.push_str(&para(None, &content, ""));
+                }
             }
             if paras.is_empty() {
                 paras = "<w:p/>".to_string();
@@ -1024,7 +1037,7 @@ pub fn import_docx(path: &std::path::Path) -> Result<DocModel, String> {
                             text,
                             caption: None,
                             rows: None,
-                            ordered: None, flow: None, col_widths: None, row_heights: None, table_width: None, sheet_name: None,
+                            ordered: None, flow: None, col_widths: None, row_heights: None, table_width: None, sheet_name: None, font_family: None, font_size: None,
                         });
                     }
                 }
@@ -1060,7 +1073,7 @@ pub fn import_docx(path: &std::path::Path) -> Result<DocModel, String> {
                             text: String::new(),
                             caption: Some(caption),
                             rows: Some(std::mem::take(&mut rows)),
-                            ordered: None, flow: None, col_widths: None, row_heights: None, table_width: None, sheet_name: None,
+                            ordered: None, flow: None, col_widths: None, row_heights: None, table_width: None, sheet_name: None, font_family: None, font_size: None,
                         });
                     }
                 }

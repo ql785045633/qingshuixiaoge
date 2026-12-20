@@ -203,7 +203,9 @@ pub fn build_xlsx(blk: &Block) -> Result<Vec<u8>, String> {
 <workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" \
 xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\
 <sheets><sheet name=\"{}\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>", esc(&sheet_name));
-    let styles = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+    let ffont = blk.font_family.clone().unwrap_or_else(|| "MiSans".to_string());
+    let fsz = blk.font_size.unwrap_or(11.0);
+    let styles = format!("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
 <styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
 <fonts count=\"2\"><font><sz val=\"11\"/><name val=\"MiSans\"/></font>\
 <font><b/><sz val=\"11\"/><name val=\"MiSans\"/></font></fonts>\
@@ -239,7 +241,7 @@ xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">
         ("xl/workbook.xml", &workbook),
         ("xl/_rels/workbook.xml.rels", wb_rels),
         ("xl/worksheets/sheet1.xml", &sheet),
-        ("xl/styles.xml", styles),
+        ("xl/styles.xml", &styles),
     ] {
         zip.start_file(name, opts).map_err(|e| e.to_string())?;
         zip.write_all(data.as_bytes()).map_err(|e| e.to_string())?;

@@ -29,7 +29,7 @@ export default function App() {
   const [refs, setRefs] = useState<RefEntry[]>(() => load('qd-docgen-refs', seedRefs));
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [zoom, setZoom] = useState(1);
-  const [pages, setPages] = useState<string[][]>([]);
+  const [pages, setPages] = useState<{ id: string; rowStart?: number; rowEnd?: number }[][]>([]);
   const [toast, setToast] = useState('');
   const [picker, setPicker] = useState<{ blockId: string; mode: 'ref' | 'xref' } | null>(null);
   const [pickerQuery, setPickerQuery] = useState('');
@@ -55,7 +55,7 @@ export default function App() {
   const citations = useMemo(() => scanCitations(doc.blocks), [doc.blocks]);
   const headingPage = useMemo(() => {
     const map = new Map<string, number>();
-    pages.forEach((ids, i) => ids.forEach((id) => map.set(id, i + 1)));
+    pages.forEach((items, i) => items.forEach((it) => { if (!map.has(it.id)) map.set(it.id, i + 1); }));
     return map;
   }, [pages]);
 
@@ -72,22 +72,39 @@ export default function App() {
     }
   }, [doc.blocks]);
 
-  // 所见即所得分页：按纸面实际高度把正文块分到 A4 页，目录页码随之生成
+  // 所见即所得分页：按纸面实际高度分到 A4 页；Excel 表行数多时自动跨页分页
   useEffect(() => {
     const raf = requestAnimationFrame(() => {
       const st = { ...defaultSettings(), ...(doc.settings ?? {}) };
       const CONTENT_H = 1123 - (st.marginTop + st.marginBottom) * 37.8 - 92 - 30;
-      const result: string[][] = [];
-      let cur: string[] = []; let used = 0;
+      type Item = { id: string; rowStart?: number; rowEnd?: number };
+      const result: Item[][] = [];
+      let cur: Item[] = []; let used = 0;
+      const newPage = () => { result.push(cur); cur = []; used = 0; };
       doc.blocks.forEach((blk, i) => {
+        if (blk.kind === 'sheet') {
+          const rows = blk.rows ?? [];
+          const rowPx = (r: number) => (blk.rowHeights?.[r] ?? 21) * 1.333 + 2;
+          let r = 0;
+          while (r < rows.length) {
+            const headH = r === 0 ? 86 : 30; // 表题+工具+列标 / 续页列标
+            let avail = CONTENT_H - used - headH;
+            if (avail < rowPx(r) && cur.length) { newPage(); continue; }
+            const start = r;
+            while (r < rows.length && avail >= rowPx(r)) { avail -= rowPx(r); r++; }
+            if (r === start) r++; // 至少一行
+            cur.push({ id: blk.id, rowStart: start, rowEnd: r });
+            used = CONTENT_H - avail;
+            if (r < rows.length) newPage();
+          }
+          return;
+        }
         const h = blockWrapEls.current.get(blk.id)?.offsetHeight ?? 34;
         const nextH = i + 1 < doc.blocks.length
           ? (blockWrapEls.current.get(doc.blocks[i + 1].id)?.offsetHeight ?? 34) : 0;
         const keepNext = isHeading(blk.kind) ? Math.min(nextH, 60) : 0;
-        if (cur.length && (blk.kind === 'appendix' || used + h + keepNext > CONTENT_H)) {
-          result.push(cur); cur = []; used = 0;
-        }
-        cur.push(blk.id); used += h;
+        if (cur.length && (blk.kind === 'appendix' || used + h + keepNext > CONTENT_H)) newPage();
+        cur.push({ id: blk.id }); used += h;
       });
       if (cur.length || !result.length) result.push(cur);
       setPages((old) => (JSON.stringify(old) === JSON.stringify(result) ? old : result));
@@ -427,7 +444,7 @@ export default function App() {
               ))}
 
               {/* 正文页：页眉页脚、字体字号与导出一致，直接在纸面上编辑 */}
-              {(pages.length ? pages : [doc.blocks.map((x) => x.id)]).map((ids, pi) => (
+              {(pages.length ? pages : [doc.blocks.map((x) => ({ id: x.id } as { id: string; rowStart?: number; rowEnd?: number }))]).map((items, pi) => (
                 <div className="paper body-paper" key={`page${pi}`} style={paperStyle}>
                   <div className="page-header" style={{ marginTop: cm(settings.headerDist) - cm(settings.marginTop) }}>
                     <img src="./logo.png" alt="" />
@@ -439,12 +456,12 @@ export default function App() {
                     </tbody></table>
                   </div>
                   <div className="page-body">
-                    {ids.map((id) => {
-                      const blk = doc.blocks.find((x) => x.id === id);
+                    {items.map((item) => {
+                      const blk = doc.blocks.find((x) => x.id === item.id);
                       if (!blk) return null;
                       return (
-                        <div key={blk.id}
-                          ref={(el) => { if (el) blockWrapEls.current.set(blk.id, el); }}
+                        <div key={`${blk.id}-${item.rowStart ?? 0}`}
+                          ref={(el) => { if (el && !item.rowStart) blockWrapEls.current.set(blk.id, el); }}
                           className={`pblk ${blk.kind} ${selectedId === blk.id ? 'sel' : ''}`}
                           onClick={() => setSelectedId(blk.id)}>
                           <div className="blk-bar">
@@ -469,6 +486,7 @@ export default function App() {
                               onChange={(patch) => patchBlock(blk.id, patch)} />
                           ) : blk.kind === 'sheet' ? (
                             <SheetEditor blk={blk} num={numbers.get(blk.id) ?? ''}
+                              rowStart={item.rowStart ?? 0} rowEnd={item.rowEnd}
                               onChange={(patch) => patchBlock(blk.id, patch)}
                               onExport={() => exportXlsx(blk)} />
                           ) : blk.kind === 'flow' ? (
@@ -845,10 +863,12 @@ function FlowEditor({ blk, num, maxH, onChange }: {
 }
 
 /** Excel 模块：网格预览、公式计算、列宽行高调整、导出 xlsx */
-function SheetEditor({ blk, num, onChange, onExport }: {
-  blk: Block; num: string; onChange: (patch: Partial<Block>) => void; onExport: () => void;
+function SheetEditor({ blk, num, rowStart = 0, rowEnd, onChange, onExport }: {
+  blk: Block; num: string; rowStart?: number; rowEnd?: number;
+  onChange: (patch: Partial<Block>) => void; onExport: () => void;
 }) {
-  const rows = blk.rows ?? [['']];
+  const allRows = blk.rows ?? [['']];
+  const rows = allRows;
   const cols = Math.max(...rows.map((r) => r.length), 1);
   const widths = blk.colWidths && blk.colWidths.length === cols
     ? blk.colWidths : Array(cols).fill(1 / cols);
@@ -887,6 +907,7 @@ function SheetEditor({ blk, num, onChange, onExport }: {
   };
   return (
     <div className="sheet-editor">
+      {rowStart === 0 && (
       <div className="caption-row paper-caption">
         <span>{num}</span>
         <input placeholder="表题" value={blk.caption ?? ''}
@@ -901,7 +922,29 @@ function SheetEditor({ blk, num, onChange, onExport }: {
           <button className="primary" onClick={onExport}>导出 Excel</button>
         </span>
       </div>
-      <table className="sheet-grid" style={{ tableLayout: 'fixed' }}>
+      )}
+      {rowStart === 0 && (
+        <div className="sheet-format">
+          <label>字体
+            <select value={blk.fontFamily ?? 'MiSans'}
+              onChange={(e) => onChange({ fontFamily: e.target.value })}>
+              {['MiSans', 'Microsoft YaHei', 'SimSun', 'SimHei', 'FangSong', 'KaiTi'].map((f) =>
+                <option key={f} value={f}>{({ MiSans: 'MiSans', 'Microsoft YaHei': '微软雅黑', SimSun: '宋体', SimHei: '黑体', FangSong: '仿宋', KaiTi: '楷体' } as Record<string, string>)[f]}</option>)}
+            </select>
+          </label>
+          <label>字号
+            <input type="number" min={8} max={28} value={blk.fontSize ?? 11}
+              onChange={(e) => onChange({ fontSize: Number(e.target.value) || 11 })} />pt
+          </label>
+          <button onClick={() => onChange({
+            rowHeights: rows.map(() => Math.round(
+              rows.reduce((a, _, r) => a + (blk.rowHeights?.[r] ?? 21), 0) / Math.max(1, rows.length))),
+          })}>平均行高</button>
+          <button onClick={() => onChange({ colWidths: Array(cols).fill(1 / cols) })}>平均列宽</button>
+          <span className="flow-hint">行数多自动分页，续页重复表头</span>
+        </div>
+      )}
+      <table className="sheet-grid" style={{ tableLayout: 'fixed', fontFamily: blk.fontFamily ?? 'MiSans', fontSize: `${blk.fontSize ?? 11}pt` }}>
         <colgroup><col style={{ width: 34 }} />{widths.map((w, i) =>
           <col key={i} style={{ width: `calc((100% - 34px) * ${w})` }} />)}</colgroup>
         <thead>
@@ -911,7 +954,7 @@ function SheetEditor({ blk, num, onChange, onExport }: {
             </th>))}</tr>
         </thead>
         <tbody>
-          {rows.map((row, r) => (
+          {rows.slice(rowStart, rowEnd).map((row, ri) => { const r = rowStart + ri; return (
             <tr key={r} style={blk.rowHeights?.[r] ? { height: `${blk.rowHeights[r]}pt` } : undefined}>
               <th className="sheet-rowhead">{r + 1}
                 <span className="row-drag" onMouseDown={dragRow(r)} /></th>
@@ -927,10 +970,10 @@ function SheetEditor({ blk, num, onChange, onExport }: {
                 );
               })}
             </tr>
-          ))}
+          ); })}
         </tbody>
       </table>
-      <div className="tbl-hint">公式如 =SUM(E2:E3)、=C2*D2；拖列头边线调列宽、行号底线调行高；导出 Word 时按计算结果成表</div>
+      {rowStart === 0 && <div className="tbl-hint">公式如 =SUM(E2:E3)、=C2*D2；拖列头边线调列宽、行号底线调行高；导出 Word 时按计算结果成表</div>}
     </div>
   );
 }
