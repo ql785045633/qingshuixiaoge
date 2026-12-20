@@ -17,4 +17,8 @@ jobs:
           python -m fontTools.subset noto.otf --text-file=scripts/gb2312-charset.txt --output-file=public/fonts/noto-sc-subset.otf --layout-features="*"
       - run: npm run tauri build
       - uses: actions/upload-artifact@v4
-        with: { name: quanding-cad-preview-windows, path: src-tauri/target/release/bundle/ }
+        with:
+          name: quanding-cad-preview-windows
+          path: |
+            src-tauri/target/release/bundle/
+            src-tauri/target/release/quanding-cad-preview.exe
