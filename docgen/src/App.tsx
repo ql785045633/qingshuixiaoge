@@ -76,7 +76,18 @@ export default function App() {
   useEffect(() => {
     const raf = requestAnimationFrame(() => {
       const st = { ...defaultSettings(), ...(doc.settings ?? {}) };
-      const CONTENT_H = 1123 - (st.marginTop + st.marginBottom) * 37.8 - 92 - 30;
+      const CONTENT_H = 1123 - (st.marginTop + st.marginBottom) * 37.8 - 70;
+      const measure = (id: string) => {
+        const el = blockWrapEls.current.get(id);
+        if (!el) return 34;
+        let h = el.offsetHeight;
+        const inner = el.firstElementChild as HTMLElement | null;
+        if (inner) {
+          const cs = getComputedStyle(inner);
+          h += parseFloat(cs.marginTop) + parseFloat(cs.marginBottom);
+        }
+        return h + 4;
+      };
       type Item = { id: string; rowStart?: number; rowEnd?: number };
       const result: Item[][] = [];
       let cur: Item[] = []; let used = 0;
@@ -99,9 +110,9 @@ export default function App() {
           }
           return;
         }
-        const h = blockWrapEls.current.get(blk.id)?.offsetHeight ?? 34;
+        const h = measure(blk.id);
         const nextH = i + 1 < doc.blocks.length
-          ? (blockWrapEls.current.get(doc.blocks[i + 1].id)?.offsetHeight ?? 34) : 0;
+          ? measure(doc.blocks[i + 1].id) : 0;
         const keepNext = isHeading(blk.kind) ? Math.min(nextH, 60) : 0;
         if (cur.length && (blk.kind === 'appendix' || used + h + keepNext > CONTENT_H)) newPage();
         cur.push({ id: blk.id }); used += h;

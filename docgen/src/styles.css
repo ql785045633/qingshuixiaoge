@@ -140,7 +140,7 @@ input, select, textarea { font: inherit; }
 .zoom-ctl button { padding: 2px 9px; }
 .paper-editor { background: #dfe5ec; overflow: auto; padding: 22px 0 70px; }
 .paper-stack { display: flex; flex-direction: column; align-items: center; gap: 24px; }
-.paper { width: 794px; height: 1123px; min-height: 1123px; padding: 76px; position: relative; flex: none;
+.paper { width: 794px; height: 1123px; min-height: 1123px; padding: 76px; position: relative; flex: none; overflow: hidden;
   font-family: "MiSans", "Microsoft YaHei", "微软雅黑", sans-serif; color: #000; }
 .cover-input { border: none; outline: none; background: transparent; text-align: center; width: 100%;
   font-family: inherit; color: #000; }
