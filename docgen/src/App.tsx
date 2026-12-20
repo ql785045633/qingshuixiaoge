@@ -38,6 +38,22 @@ export default function App() {
   const [refQuery, setRefQuery] = useState('');
   const [newRef, setNewRef] = useState({ code: '', name: '', type: '程序文件' });
   const [backend, setBackend] = useState('');
+  const [module, setModule] = useState<'word' | 'flow' | 'excel'>('word');
+  const [flowBlk, setFlowBlk] = useState<Block>(() => load('qd-docgen-flow', () => ({
+    id: uid(), kind: 'flow' as BlockKind, text: '', caption: '生产工艺流程图',
+    flow: [
+      { id: uid(), shape: 'start' as FlowShape, text: '开始' },
+      { id: uid(), shape: 'process' as FlowShape, text: '工序一' },
+      { id: uid(), shape: 'decision' as FlowShape, text: '检验合格？', branch: '返工处理' },
+      { id: uid(), shape: 'process' as FlowShape, text: '工序二' },
+      { id: uid(), shape: 'end' as FlowShape, text: '结束' },
+    ],
+  })));
+  const [sheetBlk, setSheetBlk] = useState<Block>(() => load('qd-docgen-sheet', () => ({
+    id: uid(), kind: 'sheet' as BlockKind, text: '', caption: 'Sheet1', sheetName: 'Sheet1',
+    rows: [['序号', '项目', '数量', '单价', '金额'], ['1', '', '2', '12.5', '=C2*D2'],
+      ['2', '', '3', '4', '=C3*D3'], ['', '合计', '', '', '=SUM(E2:E3)']],
+  })));
   const blockEls = useRef(new Map<string, HTMLTextAreaElement | HTMLInputElement>());
   const blockWrapEls = useRef(new Map<string, HTMLDivElement>());
   const pendingFocus = useRef<string | null>(null);
@@ -61,6 +77,8 @@ export default function App() {
 
   useEffect(() => { localStorage.setItem('qd-docgen-doc', JSON.stringify(doc)); }, [doc]);
   useEffect(() => { localStorage.setItem('qd-docgen-refs', JSON.stringify(refs)); }, [refs]);
+  useEffect(() => { localStorage.setItem('qd-docgen-flow', JSON.stringify(flowBlk)); }, [flowBlk]);
+  useEffect(() => { localStorage.setItem('qd-docgen-sheet', JSON.stringify(sheetBlk)); }, [sheetBlk]);
   useEffect(() => {
     if (inTauri()) invoke<string>('backend_info').then(setBackend).catch(() => setBackend(''));
   }, []);
@@ -333,6 +351,11 @@ export default function App() {
           <strong>荃鼎程序文件生成器</strong>
           <span>{backend ? `Rust 后端已连接 · ${backend}` : 'Tauri 2 + React + Rust'}</span>
         </div>
+        <nav className="module-tabs">
+          {([['word', 'Word 模块'], ['flow', '流程图模块'], ['excel', 'Excel 模块']] as const).map(([m, label]) => (
+            <button key={m} className={module === m ? 'on' : ''} onClick={() => setModule(m)}>{label}</button>
+          ))}
+        </nav>
         <div className="top-actions">
           <div className="menu-wrap">
             <button onClick={() => setShowTemplates(!showTemplates)}>新建 ▾</button>
@@ -357,6 +380,7 @@ export default function App() {
         </div>
       </header>
 
+      {module === 'word' && <>
       <div className="quickbar">
         <span className="qb-label">快速插入（在选中块之后）：</span>
         {(['h1', 'h2', 'h3', 'h4', 'p', 'list', 'table', 'flow', 'sheet', 'note', 'appendix'] as BlockKind[]).map((k) => (
@@ -636,6 +660,52 @@ export default function App() {
             )}
           </aside>
       </main>
+      </>}
+      {module === 'flow' && (
+        <main className="module-view">
+          <div className="module-bar">
+            <strong>流程图模块</strong><span>独立绘制，整图一页；也可插入 Word 文档交叉使用</span>
+            <button onClick={() => {
+              insertAfter(selectedId, { ...flowBlk, id: uid() });
+              setModule('word'); say('流程图已插入 Word 文档');
+            }}>插入到 Word 文档</button>
+            <button className="primary" onClick={async () => {
+              if (!inTauri()) { say('导出请用桌面版'); return; }
+              try {
+                const model = { ...doc, blocks: [b('h1', flowBlk.caption || '流程图'), flowBlk] };
+                const path = await invoke<string | null>('export_docx', { model, style });
+                if (path) say(`流程图 Word 已生成：${path}`);
+              } catch (e) { say(`生成失败：${e}`); }
+            }}>单独导出 Word</button>
+          </div>
+          <div className="module-paper">
+            <FlowEditor blk={flowBlk} num="图 1" maxH={980}
+              onChange={(patch) => setFlowBlk((f) => ({ ...f, ...patch }))} />
+          </div>
+        </main>
+      )}
+      {module === 'excel' && (
+        <main className="module-view">
+          <div className="module-bar">
+            <strong>Excel 模块</strong><span>独立表格与公式；也可插入 Word 文档交叉使用</span>
+            <button onClick={async () => {
+              if (!inTauri()) { say('导入请用桌面版'); return; }
+              const blk = await invoke<Block | null>('import_xlsx');
+              if (blk) { setSheetBlk({ ...blk, id: uid() }); say('Excel 已导入到模块'); }
+            }}>导入 Excel</button>
+            <button onClick={() => {
+              insertAfter(selectedId, { ...sheetBlk, id: uid() });
+              setModule('word'); say('Excel 表已插入 Word 文档');
+            }}>插入到 Word 文档</button>
+            <button className="primary" onClick={() => exportXlsx(sheetBlk)}>导出 Excel</button>
+          </div>
+          <div className="module-paper">
+            <SheetEditor blk={sheetBlk} num="表 1"
+              onChange={(patch) => setSheetBlk((f) => ({ ...f, ...patch }))}
+              onExport={() => exportXlsx(sheetBlk)} />
+          </div>
+        </main>
+      )}
 
       {picker && (
         <div className="picker-mask" onClick={() => setPicker(null)}>
@@ -702,21 +772,29 @@ function FlowEditor({ blk, num, maxH, onChange }: {
 }) {
   const nodes = blk.flow ?? [];
   const [sel, setSel] = useState<string | null>(null);
+  const [multi, setMulti] = useState<string[]>([]);
+  const [snap, setSnap] = useState(true);
   const W = 642, CX = 250;
-  const nodeW = (n: FlowNode) => n.w ?? 240;
-  const nodeH = (n: FlowNode) => n.h ?? (n.shape === 'decision' ? 64 : 46);
+  // 默认所有方框等长：以最宽文字为准自动定宽（手动改过宽高的除外）
+  const textW = (n: FlowNode) => Math.max(...n.text.split('\n').map((l) =>
+    [...l].reduce((a, c) => a + (c.charCodeAt(0) > 255 ? 16 : 9), 0)), 0)
+    + (n.shape === 'decision' ? 110 : 56);
+  const autoW = Math.min(380, Math.max(200, ...nodes.map(textW)));
+  const nodeW = (n: FlowNode) => n.w ?? autoW;
+  const nodeH = (n: FlowNode) => n.h ?? Math.max(n.shape === 'decision' ? 64 : 46,
+    30 + n.text.split('\n').length * 18);
   const nodeCX = (n: FlowNode) => CX + (n.xOff ?? 0);
   const GAP = 30;
   const totalH = nodes.reduce((a, n) => a + nodeH(n) + GAP, 0) - GAP + 8;
   const scale = Math.min(1, Math.max(0.35, (maxH - 40) / totalH));
   let y = 4;
-  const placed = nodes.map((n) => { const top = y; y += nodeH(n) + GAP; return { n, top, h: nodeH(n), w: nodeW(n), cx: nodeCX(n) }; });
+  const placed = nodes.map((n) => { const top = y + (n.yOff ?? 0); y += nodeH(n) + GAP; return { n, top, h: nodeH(n), w: nodeW(n), cx: nodeCX(n) }; });
   const patchNode = (id: string, patch: Partial<FlowNode>) =>
     onChange({ flow: nodes.map((n) => (n.id === id ? { ...n, ...patch } : n)) });
   const selNode = nodes.find((n) => n.id === sel);
   const shapeEl = (n: FlowNode, top: number, h: number, w: number, cx: number) => {
     const x = cx - w / 2;
-    const common = { fill: n.shape === 'decision' ? '#fff7e6' : '#eef4fb', stroke: sel === n.id ? '#b3261e' : '#0b5fa5', strokeWidth: sel === n.id ? 2.2 : 1.6 };
+    const common = { fill: n.shape === 'decision' ? '#fff7e6' : '#eef4fb', stroke: sel === n.id || multi.includes(n.id) ? '#b3261e' : '#0b5fa5', strokeWidth: sel === n.id || multi.includes(n.id) ? 2.2 : 1.6 };
     switch (n.shape) {
       case 'start': case 'end':
         return <rect x={x} y={top} width={w} height={h} rx={h / 2} {...common} />;
@@ -732,9 +810,10 @@ function FlowEditor({ blk, num, maxH, onChange }: {
     e.preventDefault(); e.stopPropagation();
     const startX = e.clientX, startY = e.clientY;
     const startW = nodeW(n), startH = nodeH(n);
+    const sn = (v: number) => (snap ? Math.round(v / 10) * 10 : Math.round(v));
     const move = (ev: MouseEvent) => patchNode(n.id, {
-      w: Math.max(90, Math.min(420, Math.round(startW + (ev.clientX - startX) * 2 / scale))),
-      h: Math.max(30, Math.min(140, Math.round(startH + (ev.clientY - startY) / scale))),
+      w: Math.max(90, Math.min(420, sn(startW + (ev.clientX - startX) * 2 / scale))),
+      h: Math.max(30, Math.min(140, sn(startH + (ev.clientY - startY) / scale))),
     });
     const up = () => { window.removeEventListener('mousemove', move); window.removeEventListener('mouseup', up); };
     window.addEventListener('mousemove', move); window.addEventListener('mouseup', up);
@@ -744,16 +823,35 @@ function FlowEditor({ blk, num, maxH, onChange }: {
     e.preventDefault();
     const startX = e.clientX; const startOff = n.xOff ?? 0;
     const move = (ev: MouseEvent) => patchNode(n.id, {
-      xOff: Math.max(-170, Math.min(170, Math.round(startOff + (ev.clientX - startX) / scale))),
+      xOff: Math.max(-170, Math.min(170,
+        snap ? Math.round((startOff + (ev.clientX - startX) / scale) / 10) * 10
+          : Math.round(startOff + (ev.clientX - startX) / scale))),
     });
     const up = () => { window.removeEventListener('mousemove', move); window.removeEventListener('mouseup', up); };
     window.addEventListener('mousemove', move); window.addEventListener('mouseup', up);
   };
+  const targets = () => (multi.length >= 2 ? nodes.filter((n) => multi.includes(n.id)) : nodes);
   const align = (mode: 'left' | 'center' | 'right') => {
-    if (!selNode) return;
-    const w = nodeW(selNode);
-    const xOff = mode === 'center' ? 0 : mode === 'left' ? -(240 - w) / 2 : (240 - w) / 2;
-    patchNode(selNode.id, { xOff: Math.round(xOff) });
+    const list = multi.length >= 2 ? targets() : selNode ? [selNode] : [];
+    if (!list.length) return;
+    const ref = Math.max(...list.map(nodeW));
+    onChange({ flow: nodes.map((n) => {
+      if (!list.some((x) => x.id === n.id)) return n;
+      const w = nodeW(n);
+      const xOff = mode === 'center' ? 0 : mode === 'left' ? -(ref - w) / 2 : (ref - w) / 2;
+      return { ...n, xOff: Math.round(xOff) };
+    }) });
+  };
+  const distribute = () => {
+    // 平均分布：选中（或全部）节点纵向间距拉平、横向居中
+    const list = targets();
+    onChange({ flow: nodes.map((n) =>
+      list.some((x) => x.id === n.id) ? { ...n, yOff: 0, xOff: 0 } : n) });
+  };
+  const oneClick = () => {
+    // 一键对齐：全部等宽（按最宽文字）+ 居中 + 均匀间距
+    onChange({ flow: nodes.map((n) => ({ ...n, w: undefined, h: undefined, xOff: 0, yOff: 0 })) });
+    setMulti([]);
   };
   return (
     <div className="flow-editor">
@@ -793,6 +891,12 @@ function FlowEditor({ blk, num, maxH, onChange }: {
           <button title="右对齐" onClick={() => align('right')}>右齐</button>
           <button title="全部节点居中" onClick={() =>
             onChange({ flow: nodes.map((n) => ({ ...n, xOff: 0 })) })}>全居中</button>
+          <button title="选中节点平均分布（未多选则全部）" onClick={distribute}>平均分布</button>
+          <button title="全部等宽居中均匀间距" onClick={oneClick}>一键对齐</button>
+          <label title="拖动时按 10px 网格吸附">
+            <input type="checkbox" checked={snap} onChange={(e) => setSnap(e.target.checked)} />网格吸附
+          </label>
+          <span className="flow-hint">Shift+点选多选{multi.length ? `（已选 ${multi.length}）` : ''}，对齐作用于多选</span>
           {selNode.shape === 'decision' && (
             <label>否→
               <select value={selNode.branchTarget ?? ''}
@@ -808,6 +912,9 @@ function FlowEditor({ blk, num, maxH, onChange }: {
       )}
       <svg width={W} height={totalH * scale} viewBox={`0 0 ${W} ${totalH}`} className="flow-svg">
         <defs>
+          <pattern id={`grid-${blk.id}`} width="10" height="10" patternUnits="userSpaceOnUse">
+            <path d="M10,0 L0,0 0,10" fill="none" stroke="#e3ebf4" strokeWidth="0.6" />
+          </pattern>
           <marker id={`arr-${blk.id}`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
             <path d="M0,0 L10,5 L0,10 z" fill="#0b5fa5" />
           </marker>
@@ -815,12 +922,17 @@ function FlowEditor({ blk, num, maxH, onChange }: {
             <path d="M0,0 L10,5 L0,10 z" fill="#b3261e" />
           </marker>
         </defs>
+        {snap && <rect x={0} y={0} width={W} height={totalH} fill={`url(#grid-${blk.id})`} />}
         {placed.map(({ n, top, h, w, cx }, i) => {
           const target = n.shape === 'decision' && n.branchTarget
             ? placed.find((p) => p.n.id === n.branchTarget) : undefined;
           const laneX = 560;
           return (
-            <g key={n.id} onClick={() => setSel(n.id)} onMouseDown={dragMove(n)}>
+            <g key={n.id} onClick={(e) => {
+              setSel(n.id);
+              if (e.shiftKey) setMulti((m) => m.includes(n.id) ? m.filter((x) => x !== n.id) : [...m, n.id]);
+              else setMulti([]);
+            }} onMouseDown={dragMove(n)}>
               {i > 0 && (
                 <path d={`M${placed[i - 1].cx},${top - GAP} L${placed[i - 1].cx},${top - GAP / 2} L${cx},${top - GAP / 2} L${cx},${top - 2}`}
                   fill="none" stroke="#0b5fa5" strokeWidth={1.6} markerEnd={`url(#arr-${blk.id})`} />

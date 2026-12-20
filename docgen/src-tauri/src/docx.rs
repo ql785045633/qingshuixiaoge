@@ -58,6 +58,8 @@ pub struct FlowNode {
     pub h: Option<f64>,
     #[serde(default)]
     pub x_off: Option<f64>,
+    #[serde(default)]
+    pub y_off: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -417,9 +419,15 @@ behindDoc=\"0\" locked=\"0\" layoutInCell=\"1\" allowOverlap=\"1\"><wp:simplePos
         let mut yy = 3.0;
         for n in nodes {
             let h = node_h(n) * scale;
-            let w = n.w.unwrap_or(240.0) * 0.75 * scale.max(0.7);
+            let auto_w = nodes.iter().map(|x| {
+                let tw: f64 = x.text.lines().map(|l| l.chars()
+                    .map(|c| if (c as u32) > 255 { 16.0 } else { 9.0 }).sum::<f64>())
+                    .fold(0.0, f64::max);
+                (tw + if x.shape == "decision" { 110.0 } else { 56.0 }).clamp(200.0, 380.0)
+            }).fold(0.0, f64::max);
+            let w = n.w.unwrap_or(auto_w) * 0.75 * scale.max(0.7);
             let cx = canvas_w * 0.39 + n.x_off.unwrap_or(0.0) * 0.75;
-            placed.push((yy, h, w, cx));
+            placed.push((yy + n.y_off.unwrap_or(0.0) * 0.75, h, w, cx));
             yy += h + gap * scale;
         }
     }

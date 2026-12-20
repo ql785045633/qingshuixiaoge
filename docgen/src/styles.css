@@ -252,3 +252,10 @@ input, select, textarea { font: inherit; }
 .sheet-format input[type=number] { width: 52px; }
 .sheet-format button { padding: 2px 9px; font-size: 12px; }
 .sheet-grid td input { font-size: inherit; font-family: inherit; }
+.module-tabs { display: flex; gap: 4px; margin-left: 18px; }
+.module-tabs button { padding: 6px 14px; border-radius: 8px; }
+.module-tabs button.on { background: #0b5fa5; color: #fff; border-color: #0b5fa5; font-weight: 600; }
+.module-view { flex: 1; overflow: auto; padding: 18px; background: #dfe5ec; }
+.module-bar { max-width: 860px; margin: 0 auto 14px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.module-bar span { color: #51637a; font-size: 13px; flex: 1; }
+.module-paper { max-width: 860px; margin: 0 auto; background: #fff; padding: 36px 48px; box-shadow: 0 4px 22px rgba(20,35,55,.16); min-height: 1000px; }
