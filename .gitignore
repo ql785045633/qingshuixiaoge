@@ -1,0 +1,10 @@
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+*.log
+*.tsbuildinfo
+public/wasm/
+public/fonts/
+public/samples/
+src-tauri/icons/
