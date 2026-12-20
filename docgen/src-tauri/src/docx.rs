@@ -46,6 +46,14 @@ pub struct FlowNode {
     pub text: String,
     #[serde(default)]
     pub branch: Option<String>,
+    #[serde(default)]
+    pub branch_target: Option<String>,
+    #[serde(default)]
+    pub w: Option<f64>,
+    #[serde(default)]
+    pub h: Option<f64>,
+    #[serde(default)]
+    pub x_off: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -310,17 +318,14 @@ fn flow_xml(nodes: &[FlowNode], st: &PageSettings) -> String {
     let emu = |pt: f64| (pt * 12700.0) as i64;
     let content_w = (21.0 - st.margin_left - st.margin_right) * 28.3465; // pt
     let content_h = (29.7 - st.margin_top - st.margin_bottom) * 28.3465 - 80.0;
-    let node_h = |n: &FlowNode| if n.shape == "decision" { 48.0 } else { 34.5 };
+    let node_h = |n: &FlowNode| n.h.map(|h| h * 0.75).unwrap_or(if n.shape == "decision" { 48.0 } else { 34.5 });
     let gap = 22.5;
     let total_h: f64 = nodes.iter().map(|n| node_h(n) + gap).sum::<f64>() - gap + 6.0;
     let scale = (content_h / total_h).min(1.0).max(0.3);
     let canvas_w = content_w;
     let canvas_h = total_h * scale;
-    let cx = canvas_w * 0.39;
-    let nw = 180.0 * scale.max(0.7);
     let mut shapes = String::new();
     let mut id = 5000usize;
-    let mut y = 3.0;
     let text_box_sz = |text: &str, sz: i64| -> String {
         let paras: String = text.split('\n').map(|line| format!(
             "<w:p><w:pPr><w:jc w:val=\"center\"/></w:pPr><w:r><w:rPr>\
@@ -350,7 +355,7 @@ behindDoc=\"0\" locked=\"0\" layoutInCell=\"1\" allowOverlap=\"1\">\
 </a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>",
             251660000 + id, emu(x), emu(y), emu(w), emu(h), 6000 + id, id, emu(w), emu(h), text_box_sz(text, if fill == "FFFFFF" { 18 } else { 22 }))
     };
-    let connector = |x1: f64, y1: f64, x2: f64, y2: f64, color: &str| -> String {
+    let connector = |x1: f64, y1: f64, x2: f64, y2: f64, color: &str, arrow: bool| -> String {
         // 细矩形作线 + 三角作箭头，兼容 Word/WPS/LibreOffice
         let vertical = (x2 - x1).abs() < (y2 - y1).abs();
         let (lx, ly, lw, lh) = if vertical {
@@ -391,16 +396,33 @@ behindDoc=\"0\" locked=\"0\" layoutInCell=\"1\" allowOverlap=\"1\"><wp:simplePos
 <wps:txbx><w:txbxContent><w:p/></w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp>\
 </a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>",
             emu(ax), emu(ay), emu(9.0), emu(9.0), emu(9.0), emu(9.0));
-        format!("{line}{arrow}")
+        if arrow { format!("{line}{arrow}") } else { line }
     };
+    // 预计算每个节点位置（大小/偏移自由调整，判断可关联到任意工序）
+    let mut placed: Vec<(f64, f64, f64, f64)> = Vec::new(); // top,h,w,cx (pt,已缩放)
+    {
+        let mut yy = 3.0;
+        for n in nodes {
+            let h = node_h(n) * scale;
+            let w = n.w.unwrap_or(240.0) * 0.75 * scale.max(0.7);
+            let cx = canvas_w * 0.39 + n.x_off.unwrap_or(0.0) * 0.75;
+            placed.push((yy, h, w, cx));
+            yy += h + gap * scale;
+        }
+    }
     for (i, n) in nodes.iter().enumerate() {
-        let h = node_h(n) * scale;
-        let top = y;
+        let (top, h, nw, cx) = placed[i];
         if i > 0 {
-            shapes.push_str(&connector(cx, top - gap * scale, cx, top - 1.5, "0B5FA5"));
+            let (ptop, ph, _pw, pcx) = placed[i - 1];
+            let mid_y = top - gap * scale / 2.0;
+            shapes.push_str(&connector(pcx, ptop + ph, pcx, mid_y, "0B5FA5", false));
+            if (pcx - cx).abs() > 1.0 {
+                shapes.push_str(&connector(pcx, mid_y, cx, mid_y, "0B5FA5", false));
+            }
+            shapes.push_str(&connector(cx, mid_y, cx, top - 1.5, "0B5FA5", true));
             if nodes[i - 1].shape == "decision" {
                 id += 1;
-                shapes.push_str(&shape(id, "rect", cx + 6.0, top - gap * scale, 22.0, 14.0,
+                shapes.push_str(&shape(id, "rect", cx + 6.0, mid_y - 7.0, 22.0, 14.0,
                     "FFFFFF", "FFFFFF", "是"));
             }
         }
@@ -413,16 +435,30 @@ behindDoc=\"0\" locked=\"0\" layoutInCell=\"1\" allowOverlap=\"1\"><wp:simplePos
         id += 1;
         shapes.push_str(&shape(id, prst, cx - nw / 2.0, top, nw, h, fill, "0B5FA5", &n.text));
         if n.shape == "decision" {
-            let bx = cx + nw / 2.0 + 48.0;
-            shapes.push_str(&connector(cx + nw / 2.0, top + h / 2.0, bx - 2.0, top + h / 2.0, "B3261E"));
-            id += 1;
-            shapes.push_str(&shape(id, "rect", cx + nw / 2.0 + 8.0, top + h / 2.0 - 16.0, 22.0, 14.0,
-                "FFFFFF", "FFFFFF", "否"));
-            id += 1;
-            shapes.push_str(&shape(id, "rect", bx, top + h / 2.0 - h / 2.0, 112.0, h,
-                "FDF0EF", "B3261E", n.branch.as_deref().unwrap_or("")));
+            let target = n.branch_target.as_ref()
+                .and_then(|tid| nodes.iter().position(|x| &x.id == tid))
+                .map(|ti| placed[ti]);
+            if let Some((ttop, th, tw, tcx)) = target {
+                let lane_x = canvas_w - 28.0;
+                let y1 = top + h / 2.0;
+                let y2 = ttop + th / 2.0;
+                shapes.push_str(&connector(cx + nw / 2.0, y1, lane_x, y1, "B3261E", false));
+                shapes.push_str(&connector(lane_x, y1, lane_x, y2, "B3261E", false));
+                shapes.push_str(&connector(lane_x, y2, tcx + tw / 2.0 + 2.0, y2, "B3261E", true));
+                id += 1;
+                shapes.push_str(&shape(id, "rect", cx + nw / 2.0 + 8.0, y1 - 16.0, 22.0, 14.0,
+                    "FFFFFF", "FFFFFF", "否"));
+            } else {
+                let bx = cx + nw / 2.0 + 48.0;
+                shapes.push_str(&connector(cx + nw / 2.0, top + h / 2.0, bx - 2.0, top + h / 2.0, "B3261E", true));
+                id += 1;
+                shapes.push_str(&shape(id, "rect", cx + nw / 2.0 + 8.0, top + h / 2.0 - 16.0, 22.0, 14.0,
+                    "FFFFFF", "FFFFFF", "否"));
+                id += 1;
+                shapes.push_str(&shape(id, "rect", bx, top + h / 2.0 - h / 2.0, 112.0, h,
+                    "FDF0EF", "B3261E", n.branch.as_deref().unwrap_or("")));
+            }
         }
-        y += h + gap * scale;
     }
     format!("<w:p><w:pPr><w:keepNext/><w:spacing w:line=\"{}\" w:lineRule=\"exact\"/></w:pPr>{shapes}<w:r><w:t> </w:t></w:r></w:p>",
         (canvas_h * 20.0) as i64)

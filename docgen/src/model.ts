@@ -4,7 +4,7 @@
 export type BlockKind = 'h1' | 'h2' | 'h3' | 'h4' | 'p' | 'list' | 'table' | 'note' | 'appendix' | 'flow' | 'sheet';
 
 export type FlowShape = 'start' | 'process' | 'decision' | 'document' | 'end';
-export interface FlowNode { id: string; shape: FlowShape; text: string; branch?: string; }
+export interface FlowNode { id: string; shape: FlowShape; text: string; branch?: string; branchTarget?: string; w?: number; h?: number; xOff?: number; }
 
 export interface Block {
   id: string;

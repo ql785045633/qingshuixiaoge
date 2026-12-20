@@ -667,39 +667,68 @@ const FLOW_SHAPES: [FlowShape, string][] = [
   ['start', '开始'], ['process', '工序'], ['decision', '判断'], ['document', '文档'], ['end', '结束'],
 ];
 
-/** 流程图绘制：纵向链 + 判断分支，整图缩放进一页，永不截断成两页 */
+/** 流程图绘制：节点大小/位置自由调整、判断可关联到任意工序，整图缩放进一页不截断 */
 function FlowEditor({ blk, num, maxH, onChange }: {
   blk: Block; num: string; maxH: number; onChange: (patch: Partial<Block>) => void;
 }) {
   const nodes = blk.flow ?? [];
   const [sel, setSel] = useState<string | null>(null);
-  const W = 642, CX = 250, NW = 240;
-  const nodeH = (n: FlowNode) => (n.shape === 'decision' ? 64 : 46);
+  const W = 642, CX = 250;
+  const nodeW = (n: FlowNode) => n.w ?? 240;
+  const nodeH = (n: FlowNode) => n.h ?? (n.shape === 'decision' ? 64 : 46);
+  const nodeCX = (n: FlowNode) => CX + (n.xOff ?? 0);
   const GAP = 30;
   const totalH = nodes.reduce((a, n) => a + nodeH(n) + GAP, 0) - GAP + 8;
-  const scale = Math.min(1, Math.max(0.35, (maxH - 34) / totalH));
+  const scale = Math.min(1, Math.max(0.35, (maxH - 40) / totalH));
   let y = 4;
-  const placed = nodes.map((n) => { const top = y; y += nodeH(n) + GAP; return { n, top, h: nodeH(n) }; });
+  const placed = nodes.map((n) => { const top = y; y += nodeH(n) + GAP; return { n, top, h: nodeH(n), w: nodeW(n), cx: nodeCX(n) }; });
   const patchNode = (id: string, patch: Partial<FlowNode>) =>
     onChange({ flow: nodes.map((n) => (n.id === id ? { ...n, ...patch } : n)) });
   const selNode = nodes.find((n) => n.id === sel);
-  const shapeEl = (n: FlowNode, top: number, h: number) => {
-    const x = CX - NW / 2;
-    const common = { fill: n.shape === 'decision' ? '#fff7e6' : '#eef4fb', stroke: '#0b5fa5', strokeWidth: 1.6 };
+  const shapeEl = (n: FlowNode, top: number, h: number, w: number, cx: number) => {
+    const x = cx - w / 2;
+    const common = { fill: n.shape === 'decision' ? '#fff7e6' : '#eef4fb', stroke: sel === n.id ? '#b3261e' : '#0b5fa5', strokeWidth: sel === n.id ? 2.2 : 1.6 };
     switch (n.shape) {
       case 'start': case 'end':
-        return <rect x={x} y={top} width={NW} height={h} rx={h / 2} {...common} />;
+        return <rect x={x} y={top} width={w} height={h} rx={h / 2} {...common} />;
       case 'decision':
-        return <polygon points={`${CX},${top} ${CX + NW / 2},${top + h / 2} ${CX},${top + h} ${CX - NW / 2},${top + h / 2}`} {...common} />;
+        return <polygon points={`${cx},${top} ${cx + w / 2},${top + h / 2} ${cx},${top + h} ${cx - w / 2},${top + h / 2}`} {...common} />;
       case 'document':
-        return <path d={`M${x},${top} H${x + NW} V${top + h - 10} Q${CX},${top + h + 8} ${x},${top + h - 10} Z`} {...common} />;
+        return <path d={`M${x},${top} H${x + w} V${top + h - 10} Q${cx},${top + h + 8} ${x},${top + h - 10} Z`} {...common} />;
       default:
-        return <rect x={x} y={top} width={NW} height={h} rx={4} {...common} />;
+        return <rect x={x} y={top} width={w} height={h} rx={4} {...common} />;
     }
+  };
+  const dragSize = (n: FlowNode) => (e: React.MouseEvent) => {
+    e.preventDefault(); e.stopPropagation();
+    const startX = e.clientX, startY = e.clientY;
+    const startW = nodeW(n), startH = nodeH(n);
+    const move = (ev: MouseEvent) => patchNode(n.id, {
+      w: Math.max(90, Math.min(420, Math.round(startW + (ev.clientX - startX) * 2 / scale))),
+      h: Math.max(30, Math.min(140, Math.round(startH + (ev.clientY - startY) / scale))),
+    });
+    const up = () => { window.removeEventListener('mousemove', move); window.removeEventListener('mouseup', up); };
+    window.addEventListener('mousemove', move); window.addEventListener('mouseup', up);
+  };
+  const dragMove = (n: FlowNode) => (e: React.MouseEvent) => {
+    if ((e.target as HTMLElement).tagName === 'TEXTAREA') return;
+    e.preventDefault();
+    const startX = e.clientX; const startOff = n.xOff ?? 0;
+    const move = (ev: MouseEvent) => patchNode(n.id, {
+      xOff: Math.max(-170, Math.min(170, Math.round(startOff + (ev.clientX - startX) / scale))),
+    });
+    const up = () => { window.removeEventListener('mousemove', move); window.removeEventListener('mouseup', up); };
+    window.addEventListener('mousemove', move); window.addEventListener('mouseup', up);
+  };
+  const align = (mode: 'left' | 'center' | 'right') => {
+    if (!selNode) return;
+    const w = nodeW(selNode);
+    const xOff = mode === 'center' ? 0 : mode === 'left' ? -(240 - w) / 2 : (240 - w) / 2;
+    patchNode(selNode.id, { xOff: Math.round(xOff) });
   };
   return (
     <div className="flow-editor">
-      <div className="caption-row paper-caption">
+      <div className="caption-row paper-caption flow-caption">
         <span>{num}</span>
         <input placeholder="图题，如：生产工艺流程图" value={blk.caption ?? ''}
           onChange={(e) => onChange({ caption: e.target.value })} />
@@ -725,7 +754,27 @@ function FlowEditor({ blk, num, maxH, onChange }: {
             if (i < nodes.length - 1) { const next = [...nodes]; [next[i + 1], next[i]] = [next[i], next[i + 1]]; onChange({ flow: next }); }
           }}>↓</button>
           <button className="danger" onClick={() => onChange({ flow: nodes.filter((n) => n.id !== selNode.id) })}>删节点</button>
-          <span className="flow-hint">点节点改文字；判断节点右侧是「否」分支</span>
+          <span className="flow-sep" />
+          <label>宽<input type="number" value={nodeW(selNode)}
+            onChange={(e) => patchNode(selNode.id, { w: Number(e.target.value) || 240 })} /></label>
+          <label>高<input type="number" value={nodeH(selNode)}
+            onChange={(e) => patchNode(selNode.id, { h: Number(e.target.value) || 46 })} /></label>
+          <button title="左对齐" onClick={() => align('left')}>左齐</button>
+          <button title="居中对齐" onClick={() => align('center')}>居中</button>
+          <button title="右对齐" onClick={() => align('right')}>右齐</button>
+          <button title="全部节点居中" onClick={() =>
+            onChange({ flow: nodes.map((n) => ({ ...n, xOff: 0 })) })}>全居中</button>
+          {selNode.shape === 'decision' && (
+            <label>否→
+              <select value={selNode.branchTarget ?? ''}
+                onChange={(e) => patchNode(selNode.id, { branchTarget: e.target.value || undefined })}>
+                <option value="">分支框</option>
+                {nodes.filter((n) => n.id !== selNode.id).map((n, i) => (
+                  <option key={n.id} value={n.id}>关联到：{n.text || `节点${i + 1}`}</option>
+                ))}
+              </select>
+            </label>
+          )}
         </div>
       )}
       <svg width={W} height={totalH * scale} viewBox={`0 0 ${W} ${totalH}`} className="flow-svg">
@@ -733,43 +782,67 @@ function FlowEditor({ blk, num, maxH, onChange }: {
           <marker id={`arr-${blk.id}`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
             <path d="M0,0 L10,5 L0,10 z" fill="#0b5fa5" />
           </marker>
+          <marker id={`arrR-${blk.id}`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M0,0 L10,5 L0,10 z" fill="#b3261e" />
+          </marker>
         </defs>
-        {placed.map(({ n, top, h }, i) => (
-          <g key={n.id} onClick={() => setSel(n.id)} className={sel === n.id ? 'flow-sel' : ''}>
-            {i > 0 && (
-              <line x1={CX} y1={top - GAP} x2={CX} y2={top - 2} stroke="#0b5fa5" strokeWidth={1.6}
-                markerEnd={`url(#arr-${blk.id})`} />
-            )}
-            {placed[i - 1]?.n.shape === 'decision' && (
-              <text x={CX + 8} y={top - GAP / 2 + 4} fontSize={12} fill="#0b5fa5">是</text>
-            )}
-            {shapeEl(n, top, h)}
-            <foreignObject x={CX - NW / 2 + 14} y={top + 4} width={NW - 28} height={h - 8}>
-              <textarea className="flow-text" value={n.text} rows={2}
-                onChange={(e) => patchNode(n.id, { text: e.target.value })}
-                onFocus={() => setSel(n.id)} />
-            </foreignObject>
-            {n.shape === 'decision' && (
-              <g>
-                <line x1={CX + NW / 2} y1={top + h / 2} x2={CX + NW / 2 + 62} y2={top + h / 2}
-                  stroke="#b3261e" strokeWidth={1.6} markerEnd={`url(#arr-${blk.id})`} />
-                <text x={CX + NW / 2 + 22} y={top + h / 2 - 6} fontSize={12} fill="#b3261e">否</text>
-                <rect x={CX + NW / 2 + 64} y={top + h / 2 - 23} width={150} height={46} rx={4}
-                  fill="#fdf0ef" stroke="#b3261e" strokeWidth={1.4} />
-                <foreignObject x={CX + NW / 2 + 72} y={top + h / 2 - 19} width={134} height={38}>
-                  <textarea className="flow-text" value={n.branch ?? ''} rows={2} placeholder="分支处理"
-                    onChange={(e) => patchNode(n.id, { branch: e.target.value })}
+        {placed.map(({ n, top, h, w, cx }, i) => {
+          const target = n.shape === 'decision' && n.branchTarget
+            ? placed.find((p) => p.n.id === n.branchTarget) : undefined;
+          const laneX = 560;
+          return (
+            <g key={n.id} onClick={() => setSel(n.id)} onMouseDown={dragMove(n)}>
+              {i > 0 && (
+                <path d={`M${placed[i - 1].cx},${top - GAP} L${placed[i - 1].cx},${top - GAP / 2} L${cx},${top - GAP / 2} L${cx},${top - 2}`}
+                  fill="none" stroke="#0b5fa5" strokeWidth={1.6} markerEnd={`url(#arr-${blk.id})`} />
+              )}
+              {placed[i - 1]?.n.shape === 'decision' && (
+                <text x={cx + 8} y={top - GAP / 2 + 4} fontSize={12} fill="#0b5fa5">是</text>
+              )}
+              {shapeEl(n, top, h, w, cx)}
+              <foreignObject x={cx - w / 2 + 16} y={top} width={w - 32} height={h}>
+                <div className="flow-text-wrap">
+                  <textarea className="flow-text" value={n.text} rows={2}
+                    onChange={(e) => patchNode(n.id, { text: e.target.value })}
                     onFocus={() => setSel(n.id)} />
-                </foreignObject>
-              </g>
-            )}
-          </g>
-        ))}
+                </div>
+              </foreignObject>
+              {sel === n.id && (
+                <circle cx={cx + w / 2} cy={top + h} r={7} fill="#b3261e" stroke="#fff" strokeWidth={2}
+                  style={{ cursor: 'nwse-resize' }} onMouseDown={dragSize(n)}>
+                  <title>拖动调整方框大小</title>
+                </circle>
+              )}
+              {n.shape === 'decision' && !target && (
+                <g>
+                  <line x1={cx + w / 2} y1={top + h / 2} x2={cx + w / 2 + 62} y2={top + h / 2}
+                    stroke="#b3261e" strokeWidth={1.6} markerEnd={`url(#arrR-${blk.id})`} />
+                  <text x={cx + w / 2 + 22} y={top + h / 2 - 6} fontSize={12} fill="#b3261e">否</text>
+                  <rect x={cx + w / 2 + 64} y={top + h / 2 - 23} width={150} height={46} rx={4}
+                    fill="#fdf0ef" stroke="#b3261e" strokeWidth={1.4} />
+                  <foreignObject x={cx + w / 2 + 72} y={top + h / 2 - 23} width={134} height={46}>
+                    <div className="flow-text-wrap">
+                      <textarea className="flow-text" value={n.branch ?? ''} rows={2} placeholder="分支处理"
+                        onChange={(e) => patchNode(n.id, { branch: e.target.value })}
+                        onFocus={() => setSel(n.id)} />
+                    </div>
+                  </foreignObject>
+                </g>
+              )}
+              {n.shape === 'decision' && target && (
+                <g>
+                  <path d={`M${cx + w / 2},${top + h / 2} L${laneX},${top + h / 2} L${laneX},${target.top + target.h / 2} L${target.cx + target.w / 2 + 2},${target.top + target.h / 2}`}
+                    fill="none" stroke="#b3261e" strokeWidth={1.6} markerEnd={`url(#arrR-${blk.id})`} />
+                  <text x={cx + w / 2 + 22} y={top + h / 2 - 6} fontSize={12} fill="#b3261e">否</text>
+                </g>
+              )}
+            </g>
+          );
+        })}
       </svg>
     </div>
   );
 }
-
 
 /** Excel 模块：网格预览、公式计算、列宽行高调整、导出 xlsx */
 function SheetEditor({ blk, num, onChange, onExport }: {

@@ -238,3 +238,12 @@ input, select, textarea { font: inherit; }
 .pblk:hover .sheet-tools, .pblk.sel .sheet-tools { opacity: 1; }
 .sheet-tools button { padding: 2px 8px; font-size: 12px; }
 .sheet-name { width: 90px; border: 1px solid #c4cedb; border-radius: 5px; padding: 3px 7px; font-size: 12px; }
+
+/* 流程图修正：标题不重叠、文字居中、工具条不压页眉 */
+.flow-caption { margin: 4px 0 10px; position: relative; z-index: 2; }
+.flow-tools { position: static; margin: 0 0 8px; flex-wrap: wrap; }
+.flow-tools label { display: inline-flex; align-items: center; gap: 3px; color: #51637a; }
+.flow-tools input[type=number] { width: 52px; border: 1px solid #c4cedb; border-radius: 5px; padding: 2px 5px; }
+.flow-sep { width: 1px; height: 18px; background: #c4cedb; }
+.flow-text-wrap { width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; }
+.flow-text { height: auto; max-height: 100%; text-align: center; }
