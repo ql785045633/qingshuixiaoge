@@ -28,7 +28,8 @@ export default function App() {
   })));
   const [refs, setRefs] = useState<RefEntry[]>(() => load('qd-docgen-refs', seedRefs));
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [preview, setPreview] = useState(false);
+  const [zoom, setZoom] = useState(1);
+  const [pages, setPages] = useState<string[][]>([]);
   const [toast, setToast] = useState('');
   const [picker, setPicker] = useState<{ blockId: string; mode: 'ref' | 'xref' } | null>(null);
   const [pickerQuery, setPickerQuery] = useState('');
@@ -38,12 +39,18 @@ export default function App() {
   const [newRef, setNewRef] = useState({ code: '', name: '', type: '程序文件' });
   const [backend, setBackend] = useState('');
   const blockEls = useRef(new Map<string, HTMLTextAreaElement | HTMLInputElement>());
+  const blockWrapEls = useRef(new Map<string, HTMLDivElement>());
   const pendingFocus = useRef<string | null>(null);
 
   const numbers = useMemo(() => computeNumbers(doc.blocks), [doc.blocks]);
   const headings = doc.blocks.filter((x) => isHeading(x.kind));
   const style = STYLE_PRESETS.find((s) => s.id === doc.styleId) ?? STYLE_PRESETS[0];
   const citations = useMemo(() => scanCitations(doc.blocks), [doc.blocks]);
+  const headingPage = useMemo(() => {
+    const map = new Map<string, number>();
+    pages.forEach((ids, i) => ids.forEach((id) => map.set(id, i + 1)));
+    return map;
+  }, [pages]);
 
   useEffect(() => { localStorage.setItem('qd-docgen-doc', JSON.stringify(doc)); }, [doc]);
   useEffect(() => { localStorage.setItem('qd-docgen-refs', JSON.stringify(refs)); }, [refs]);
@@ -57,6 +64,28 @@ export default function App() {
       pendingFocus.current = null;
     }
   }, [doc.blocks]);
+
+  // 所见即所得分页：按纸面实际高度把正文块分到 A4 页，目录页码随之生成
+  useEffect(() => {
+    const raf = requestAnimationFrame(() => {
+      const CONTENT_H = 838; // A4 内容区高(px)：1123 - 上下边距152 - 页眉约92 - 页脚预留41
+      const result: string[][] = [];
+      let cur: string[] = []; let used = 0;
+      doc.blocks.forEach((blk, i) => {
+        const h = blockWrapEls.current.get(blk.id)?.offsetHeight ?? 34;
+        const nextH = i + 1 < doc.blocks.length
+          ? (blockWrapEls.current.get(doc.blocks[i + 1].id)?.offsetHeight ?? 34) : 0;
+        const keepNext = isHeading(blk.kind) ? Math.min(nextH, 60) : 0;
+        if (cur.length && (blk.kind === 'appendix' || used + h + keepNext > CONTENT_H)) {
+          result.push(cur); cur = []; used = 0;
+        }
+        cur.push(blk.id); used += h;
+      });
+      if (cur.length || !result.length) result.push(cur);
+      setPages((old) => (JSON.stringify(old) === JSON.stringify(result) ? old : result));
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [doc.blocks, doc.meta, zoom]);
 
   const say = (msg: string) => { setToast(msg); window.setTimeout(() => setToast(''), 4200); };
   const setMeta = (patch: Partial<Meta>) => setDoc((d) => ({ ...d, meta: { ...d.meta, ...patch } }));
@@ -252,9 +281,11 @@ export default function App() {
           <button onClick={importDocx}>导入 DOCX</button>
           <button onClick={openProject}>打开项目</button>
           <button onClick={saveProject}>保存项目</button>
-          <button className={preview ? 'on' : ''} onClick={() => setPreview(!preview)}>
-            {preview ? '返回编辑' : '纸面预览'}
-          </button>
+          <span className="zoom-ctl">
+            <button onClick={() => setZoom((z) => Math.max(0.6, +(z - 0.1).toFixed(2)))}>－</button>
+            <span>{Math.round(zoom * 100)}%</span>
+            <button onClick={() => setZoom((z) => Math.min(1.4, +(z + 0.1).toFixed(2)))}>＋</button>
+          </span>
           <button className="primary" onClick={exportDocx}>生成 DOCX</button>
         </div>
       </header>
@@ -278,10 +309,7 @@ export default function App() {
         <span className="hint">快捷键：Ctrl+1~4 标题 · Ctrl+0 正文 · 标题里 Tab 降级 / Shift+Tab 升级 · 输入《 弹出引用库</span>
       </div>
 
-      {preview ? (
-        <PaperPreview doc={doc} numbers={numbers} />
-      ) : (
-        <main className="layout">
+      <main className="layout">
           <aside className="outline">
             <h3>大纲（自动编号）</h3>
             {headings.map((h) => (
@@ -311,57 +339,139 @@ export default function App() {
             </div>
           </aside>
 
-          <section className="editor">
-            {doc.blocks.map((blk) => (
-              <div key={blk.id}
-                className={`blk ${blk.kind} ${selectedId === blk.id ? 'sel' : ''}`}
-                onClick={() => setSelectedId(blk.id)}>
-                <div className="blk-bar">
-                  <select value={blk.kind} onChange={(e) => setKind(blk.id, e.target.value as BlockKind)}>
-                    {(Object.keys(KIND_LABEL) as BlockKind[]).map((k) =>
-                      <option key={k} value={k}>{KIND_LABEL[k]}</option>)}
-                  </select>
-                  {isHeading(blk.kind) && <span className="blk-num">{numbers.get(blk.id)}</span>}
-                  {blk.kind === 'table' && <span className="blk-num">{numbers.get(blk.id)}</span>}
-                  <span className="blk-ops">
-                    <button title="引用文件（插入《名称》（编号））"
-                      onClick={() => { setPicker({ blockId: blk.id, mode: 'ref' }); setPickerQuery(''); }}>《引用</button>
-                    <button title="引用本文件标题（见 X.X 标题）"
-                      onClick={() => { setPicker({ blockId: blk.id, mode: 'xref' }); setPickerQuery(''); }}>见标题</button>
-                    <button title="上移" onClick={() => moveBlock(blk.id, -1)}>↑</button>
-                    <button title="下移" onClick={() => moveBlock(blk.id, 1)}>↓</button>
-                    <button title="在下方加正文" onClick={() => insertAfter(blk.id, b('p', ''))}>＋段</button>
-                    <button title="删除" className="danger" onClick={() => removeBlock(blk.id)}>删</button>
-                  </span>
+          <section className="editor paper-editor">
+            <div className="paper-stack" style={{ zoom }}>
+              {/* 第一页：封面（直接在纸面上改） */}
+              <div className="paper cover">
+                <img src="./logo.png" alt="" className="cover-logo" />
+                <input className="cover-title cover-input" value={doc.meta.title}
+                  placeholder="文件名称" onChange={(e) => setMeta({ title: e.target.value })} />
+                <input className="cover-docno cover-input" value={doc.meta.docNo}
+                  placeholder="文件编号" onChange={(e) => setMeta({ docNo: e.target.value })} />
+                <table className="cover-meta"><tbody>
+                  <tr><td>版　本</td><td><input value={doc.meta.version}
+                    onChange={(e) => setMeta({ version: e.target.value })} /></td></tr>
+                  <tr><td>归口部门</td><td><input value={doc.meta.department}
+                    onChange={(e) => setMeta({ department: e.target.value })} /></td></tr>
+                  <tr><td>生效日期</td><td><input value={doc.meta.effectiveDate}
+                    onChange={(e) => setMeta({ effectiveDate: e.target.value })} /></td></tr>
+                </tbody></table>
+                <div className="cover-sign">
+                  <div>制　定：<input value={doc.meta.author} placeholder=""
+                    onChange={(e) => setMeta({ author: e.target.value })} /></div>
+                  <div>审　核：<input value={doc.meta.reviewer}
+                    onChange={(e) => setMeta({ reviewer: e.target.value })} /></div>
+                  <div>批　准：<input value={doc.meta.approver}
+                    onChange={(e) => setMeta({ approver: e.target.value })} /></div>
                 </div>
-                {blk.kind === 'table' ? (
-                  <TableEditor blk={blk} num={numbers.get(blk.id) ?? ''}
-                    onChange={(patch) => patchBlock(blk.id, patch)} />
-                ) : (
-                  <AutoTextarea
-                    value={blk.text}
-                    placeholder={
-                      isHeading(blk.kind) ? '输入标题（编号自动生成）'
-                        : blk.kind === 'list' ? '每行一条'
-                          : blk.kind === 'note' ? '注：……'
-                            : '输入正文，输入《可快速引用文件，**文字**加粗'}
-                    className={`blk-text ${blk.kind}`}
-                    register={(el) => { if (el) blockEls.current.set(blk.id, el); }}
-                    onChange={(v) => onBlockChange(blk, v)}
-                    onKeyDown={(e) => onBlockKey(e, blk)}
-                    onFocus={() => setSelectedId(blk.id)}
-                  />
-                )}
-                {blk.kind === 'list' && (
-                  <label className="list-opt">
-                    <input type="checkbox" checked={!!blk.ordered}
-                      onChange={(e) => patchBlock(blk.id, { ordered: e.target.checked })} />
-                    数字编号（1. 2. 3.）
-                  </label>
-                )}
+                <div className="cover-footer">{doc.meta.company}<br />{doc.meta.companyEn}</div>
               </div>
-            ))}
-            <button className="add-end" onClick={() => insertAfter(null, b('h1', ''))}>＋ 在文末加一级标题</button>
+
+              {/* 第二页起：目录（自动生成，页码为正文页码） */}
+              {chunk(headings, 40).map((group, gi) => (
+                <div className="paper toc-paper" key={`toc${gi}`}>
+                  {gi === 0 && <div className="toc-title">目录</div>}
+                  {group.map((h) => (
+                    <div key={h.id} className={`toc-item lv${headingLevel(h.kind)}`}
+                      onClick={() => {
+                        setSelectedId(h.id);
+                        blockEls.current.get(h.id)?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+                      }}>
+                      <span className="toc-num">{numbers.get(h.id)}</span>
+                      <span>{h.text || '（未命名标题）'}</span>
+                      <span className="toc-dots" />
+                      <span>{headingPage.get(h.id) ?? 1}</span>
+                    </div>
+                  ))}
+                  <div className="cover-footer toc-footer">{doc.meta.company}<br />{doc.meta.companyEn}</div>
+                </div>
+              ))}
+
+              {/* 正文页：页眉页脚、字体字号与导出一致，直接在纸面上编辑 */}
+              {(pages.length ? pages : [doc.blocks.map((x) => x.id)]).map((ids, pi) => (
+                <div className="paper body-paper" key={`page${pi}`}>
+                  <div className="page-header">
+                    <img src="./logo.png" alt="" />
+                    <div className="ph-title">{doc.meta.title}</div>
+                    <table className="ph-meta"><tbody>
+                      <tr><td>文件编号</td><td>{doc.meta.docNo}</td></tr>
+                      <tr><td>版　本</td><td>{doc.meta.version}</td></tr>
+                      <tr><td>制定部门</td><td>{doc.meta.department}</td></tr>
+                    </tbody></table>
+                  </div>
+                  <div className="page-body">
+                    {ids.map((id) => {
+                      const blk = doc.blocks.find((x) => x.id === id);
+                      if (!blk) return null;
+                      return (
+                        <div key={blk.id}
+                          ref={(el) => { if (el) blockWrapEls.current.set(blk.id, el); }}
+                          className={`pblk ${blk.kind} ${selectedId === blk.id ? 'sel' : ''}`}
+                          onClick={() => setSelectedId(blk.id)}>
+                          <div className="blk-bar">
+                            <select value={blk.kind}
+                              onChange={(e) => setKind(blk.id, e.target.value as BlockKind)}>
+                              {(Object.keys(KIND_LABEL) as BlockKind[]).map((k) =>
+                                <option key={k} value={k}>{KIND_LABEL[k]}</option>)}
+                            </select>
+                            <span className="blk-ops">
+                              <button title="引用文件"
+                                onClick={() => { setPicker({ blockId: blk.id, mode: 'ref' }); setPickerQuery(''); }}>《引用</button>
+                              <button title="引用本文件标题"
+                                onClick={() => { setPicker({ blockId: blk.id, mode: 'xref' }); setPickerQuery(''); }}>见标题</button>
+                              <button title="上移" onClick={() => moveBlock(blk.id, -1)}>↑</button>
+                              <button title="下移" onClick={() => moveBlock(blk.id, 1)}>↓</button>
+                              <button title="在下方加正文" onClick={() => insertAfter(blk.id, b('p', ''))}>＋段</button>
+                              <button title="删除" className="danger" onClick={() => removeBlock(blk.id)}>删</button>
+                            </span>
+                          </div>
+                          {blk.kind === 'table' ? (
+                            <TableEditor blk={blk} num={numbers.get(blk.id) ?? ''}
+                              onChange={(patch) => patchBlock(blk.id, patch)} />
+                          ) : (
+                            <div className={`pline ${blk.kind}`}>
+                              {isHeading(blk.kind) &&
+                                <span className="pnum">{numbers.get(blk.id)}</span>}
+                              {blk.kind === 'list' && (
+                                <span className="plist-nums">
+                                  {blk.text.split('\n').map((_, i) => (
+                                    <span key={i}>{blk.ordered ? `（${i + 1}）` : '·'}</span>
+                                  ))}
+                                </span>
+                              )}
+                              <AutoTextarea
+                                value={blk.text}
+                                placeholder={
+                                  isHeading(blk.kind) ? '输入标题（编号自动生成）'
+                                    : blk.kind === 'list' ? '每行一条'
+                                      : blk.kind === 'note' ? '注：……'
+                                        : '输入正文，输入《可快速引用文件'}
+                                className={`blk-text ${blk.kind}`}
+                                register={(el) => { if (el) blockEls.current.set(blk.id, el); }}
+                                onChange={(v) => onBlockChange(blk, v)}
+                                onKeyDown={(e) => onBlockKey(e, blk)}
+                                onFocus={() => setSelectedId(blk.id)}
+                              />
+                            </div>
+                          )}
+                          {blk.kind === 'list' && (
+                            <label className="list-opt">
+                              <input type="checkbox" checked={!!blk.ordered}
+                                onChange={(e) => patchBlock(blk.id, { ordered: e.target.checked })} />
+                              数字编号（1. 2. 3.）
+                            </label>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                  <div className="page-footer">{pi + 1} / {pages.length || 1}</div>
+                </div>
+              ))}
+              <button className="add-end" onClick={() => insertAfter(null, b('h1', ''))}>
+                ＋ 在文末加一级标题
+              </button>
+            </div>
           </section>
 
           <aside className="right">
@@ -428,8 +538,7 @@ export default function App() {
               </div>
             )}
           </aside>
-        </main>
-      )}
+      </main>
 
       {picker && (
         <div className="picker-mask" onClick={() => setPicker(null)}>
@@ -497,7 +606,7 @@ function TableEditor({ blk, num, onChange }: {
   };
   return (
     <div className="table-editor">
-      <div className="caption-row">
+      <div className="caption-row paper-caption">
         <span>{num}</span>
         <input placeholder="表题，如：规范性引用文件" value={blk.caption ?? ''}
           onChange={(e) => onChange({ caption: e.target.value })} />
@@ -523,102 +632,9 @@ function TableEditor({ blk, num, onChange }: {
   );
 }
 
-/** **加粗** 渲染 */
-function rich(text: string) {
-  return text.split(/(\*\*[^*]+\*\*)/g).map((part, i) =>
-    part.startsWith('**') && part.endsWith('**')
-      ? <strong key={i}>{part.slice(2, -2)}</strong>
-      : <span key={i}>{part}</span>);
-}
-
-function PaperPreview({ doc, numbers }: { doc: DocModel; numbers: Map<string, string> }) {
-  const m = doc.meta;
-  const headings = doc.blocks.filter((x) => isHeading(x.kind));
-  // 纸面预览：第一页封面、第二页目录、后续正文；页眉无底纹只有下横线、页脚只有页码
-  return (
-    <div className="paper-wrap">
-      <div className="paper cover">
-        <img src="./logo.png" alt="" className="cover-logo" />
-        <h1 className="cover-title">{m.title || '（文件名称）'}</h1>
-        <div className="cover-docno">{m.docNo}</div>
-        <table className="cover-meta">
-          <tbody>
-            <tr><td>版　本</td><td>{m.version}</td></tr>
-            <tr><td>归口部门</td><td>{m.department}</td></tr>
-            <tr><td>生效日期</td><td>{m.effectiveDate.split('-').join('.')}</td></tr>
-          </tbody>
-        </table>
-        <div className="cover-sign">
-          <div>制　定：<span /></div>
-          <div>审　核：<span /></div>
-          <div>批　准：<span /></div>
-        </div>
-        <div className="cover-footer">{m.company}<br />{m.companyEn}</div>
-      </div>
-
-      <div className="paper toc-paper">
-        <div className="toc-title">目录</div>
-        {headings.map((h) => (
-          <div key={h.id} className={`toc-item lv${headingLevel(h.kind)}`}>
-            <span>{numbers.get(h.id)}　{h.text}</span>
-            <span className="toc-dots" />
-            <span>1</span>
-          </div>
-        ))}
-        <div className="cover-footer">{m.company}<br />{m.companyEn}</div>
-      </div>
-
-      <div className="paper body-paper">
-        <div className="page-header">
-          <img src="./logo.png" alt="" />
-          <div className="ph-title">{m.title}</div>
-          <table className="ph-meta">
-            <tbody>
-              <tr><td>文件编号</td><td>{m.docNo}</td></tr>
-              <tr><td>版　本</td><td>{m.version}</td></tr>
-              <tr><td>制定部门</td><td>{m.department}</td></tr>
-            </tbody>
-          </table>
-        </div>
-        {doc.blocks.map((blk) => {
-          const num = numbers.get(blk.id);
-          switch (blk.kind) {
-            case 'h1': case 'h2': case 'h3': case 'h4': case 'appendix': {
-              const Tag = `h${headingLevel(blk.kind)}` as 'h1';
-              return <Tag key={blk.id} className={`pp-${blk.kind}`}>{num}　{blk.text}</Tag>;
-            }
-            case 'list': {
-              const items = blk.text.split('\n').filter((x) => x.trim());
-              return (
-                <div key={blk.id}>
-                  {items.map((t, i) => (
-                    <p key={i} className="pp-p">{blk.ordered ? `（${i + 1}）` : '·　'}{rich(t)}</p>
-                  ))}
-                </div>
-              );
-            }
-            case 'table':
-              return (
-                <div key={blk.id}>
-                  <div className="pp-caption">{num}　{blk.caption}</div>
-                  <table className="pp-table">
-                    <tbody>
-                      {(blk.rows ?? []).map((row, r) => (
-                        <tr key={r}>{row.map((cell, c) =>
-                          r === 0 ? <th key={c}>{rich(cell)}</th> : <td key={c}>{rich(cell)}</td>)}</tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              );
-            case 'note':
-              return <p key={blk.id} className="pp-note">{rich(blk.text)}</p>;
-            default:
-              return <p key={blk.id} className="pp-p">{rich(blk.text)}</p>;
-          }
-        })}
-        <div className="page-footer">1 / 10</div>
-      </div>
-    </div>
-  );
+function chunk<T>(arr: T[], size: number): T[][] {
+  if (!arr.length) return [[]];
+  const out: T[][] = [];
+  for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size));
+  return out;
 }
