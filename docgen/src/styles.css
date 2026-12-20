@@ -200,3 +200,6 @@ input, select, textarea { font: inherit; }
 .table-editor td.th { background: #dce9f5; }
 .table-editor tbody tr:nth-child(even) td { background: #f4f8fc; }
 .table-editor td textarea { font-family: inherit; font-size: 12pt; line-height: 1.45; padding: 5px 8px; }
+/* 封面字号颜色与母版一致：标题26pt、编号22pt蓝色 */
+.cover-title { font-size: 26pt; font-weight: 600; }
+.cover-docno { font-size: 22pt; font-weight: 800; color: #4f81bd; }
