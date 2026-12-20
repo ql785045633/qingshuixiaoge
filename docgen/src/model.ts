@@ -1,7 +1,10 @@
 // 荃鼎程序文件生成器 · 数据模型、模板与编号计算
 // 与 Rust 后端 src-tauri/src/docx.rs 共用同一份 JSON 结构，改字段两边同步。
 
-export type BlockKind = 'h1' | 'h2' | 'h3' | 'h4' | 'p' | 'list' | 'table' | 'note' | 'appendix';
+export type BlockKind = 'h1' | 'h2' | 'h3' | 'h4' | 'p' | 'list' | 'table' | 'note' | 'appendix' | 'flow';
+
+export type FlowShape = 'start' | 'process' | 'decision' | 'document' | 'end';
+export interface FlowNode { id: string; shape: FlowShape; text: string; branch?: string; }
 
 export interface Block {
   id: string;
@@ -13,7 +16,23 @@ export interface Block {
   rows?: string[][];
   /** list 专用：true 为数字列表，false 为圆点列表 */
   ordered?: boolean;
+  /** flow 专用：流程图节点（纵向链，判断节点带右侧分支） */
+  flow?: FlowNode[];
+  /** table 专用：列宽比例（和为1）、行高(pt)、表宽(%) */
+  colWidths?: number[];
+  rowHeights?: number[];
+  tableWidth?: number;
 }
+
+export interface PageSettings {
+  marginTop: number; marginRight: number; marginBottom: number; marginLeft: number; // cm
+  headerDist: number; footerDist: number; // cm，页眉/页脚距纸边
+  headerSize: number; footerSize: number; // pt，页眉标题/页脚页码字号
+}
+export const defaultSettings = (): PageSettings => ({
+  marginTop: 2, marginRight: 2, marginBottom: 2, marginLeft: 2,
+  headerDist: 1.5, footerDist: 1.5, headerSize: 14, footerSize: 12,
+});
 
 export interface Revision {
   version: string;
@@ -71,6 +90,7 @@ export interface DocModel {
   meta: Meta;
   styleId: string;
   blocks: Block[];
+  settings?: PageSettings;
 }
 
 let seq = 0;
@@ -221,6 +241,7 @@ export function computeNumbers(blocks: Block[]): Map<string, string> {
   const counters = [0, 0, 0, 0];
   let appendixIdx = -1;
   let tableCount = 0;
+  let flowCount = 0;
   let appendixTableCount = 0;
   for (const blk of blocks) {
     if (blk.kind === 'appendix') {
@@ -232,6 +253,9 @@ export function computeNumbers(blocks: Block[]): Map<string, string> {
       counters[lvl]++;
       for (let i = lvl + 1; i < 4; i++) counters[i] = 0;
       out.set(blk.id, counters.slice(0, lvl + 1).join('.'));
+    } else if (blk.kind === 'flow') {
+      flowCount++;
+      out.set(blk.id, `图${flowCount}`);
     } else if (blk.kind === 'table') {
       if (appendixIdx >= 0) {
         appendixTableCount++;

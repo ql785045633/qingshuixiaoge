@@ -23,6 +23,56 @@ pub struct Block {
     pub rows: Option<Vec<Vec<String>>>,
     #[serde(default)]
     pub ordered: Option<bool>,
+    #[serde(default)]
+    pub flow: Option<Vec<FlowNode>>,
+    #[serde(default)]
+    pub col_widths: Option<Vec<f64>>,
+    #[serde(default)]
+    pub row_heights: Option<Vec<f64>>,
+    #[serde(default)]
+    pub table_width: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlowNode {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub shape: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub branch: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageSettings {
+    #[serde(default = "d2")]
+    pub margin_top: f64,
+    #[serde(default = "d2")]
+    pub margin_right: f64,
+    #[serde(default = "d2")]
+    pub margin_bottom: f64,
+    #[serde(default = "d2")]
+    pub margin_left: f64,
+    #[serde(default = "d15cm")]
+    pub header_dist: f64,
+    #[serde(default = "d15cm")]
+    pub footer_dist: f64,
+    #[serde(default = "d14")]
+    pub header_size: f64,
+    #[serde(default = "d12")]
+    pub footer_size: f64,
+}
+fn d2() -> f64 { 2.0 }
+fn d15cm() -> f64 { 1.5 }
+impl Default for PageSettings {
+    fn default() -> Self {
+        PageSettings { margin_top: 2.0, margin_right: 2.0, margin_bottom: 2.0, margin_left: 2.0,
+            header_dist: 1.5, footer_dist: 1.5, header_size: 14.0, footer_size: 12.0 }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,6 +125,8 @@ pub struct DocModel {
     pub style_id: String,
     #[serde(default)]
     pub blocks: Vec<Block>,
+    #[serde(default)]
+    pub settings: Option<PageSettings>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -151,12 +203,13 @@ fn para(style_id: Option<&str>, text: &str, extra_ppr: &str) -> String {
 
 /// 表格美化（唯一允许偏离母版之处）：表头浅蓝底加粗、边框统一、
 /// 表头跨页重复、列宽按内容权重分配；字体字号仍随母版正文。
-fn data_table(rows: &[Vec<String>]) -> String {
+fn data_table(blk: &Block, rows: &[Vec<String>], st: &PageSettings) -> String {
     if rows.is_empty() {
         return String::new();
     }
     let cols = rows.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
-    let total: i64 = 9638;
+    let content_twips = ((21.0 - st.margin_left - st.margin_right) * 567.0) as i64;
+    let total: i64 = (content_twips as f64 * blk.table_width.unwrap_or(100.0).clamp(40.0, 100.0) / 100.0) as i64;
     // 列宽权重：按该列最长文本估算，序号类窄列自动收窄
     let mut weights: Vec<f64> = vec![1.0; cols];
     for (ci, w) in weights.iter_mut().enumerate() {
@@ -168,11 +221,16 @@ fn data_table(rows: &[Vec<String>]) -> String {
             .unwrap_or(1);
         *w = (max_len as f64).sqrt().clamp(1.0, 6.0);
     }
-    let sum: f64 = weights.iter().sum();
-    let widths: Vec<i64> = weights
-        .iter()
-        .map(|w| ((total as f64 * w / sum) as i64).max(560))
-        .collect();
+    let widths: Vec<i64> = match &blk.col_widths {
+        Some(cw) if cw.len() == cols && cw.iter().sum::<f64>() > 0.0 => {
+            let sum: f64 = cw.iter().sum();
+            cw.iter().map(|w| ((total as f64 * w / sum) as i64).max(280)).collect()
+        }
+        _ => {
+            let sum: f64 = weights.iter().sum();
+            weights.iter().map(|w| ((total as f64 * w / sum) as i64).max(560)).collect()
+        }
+    };
     let grid: String = widths
         .iter()
         .map(|w| format!("<w:gridCol w:w=\"{w}\"/>"))
@@ -194,6 +252,11 @@ fn data_table(rows: &[Vec<String>]) -> String {
     for (ri, row) in rows.iter().enumerate() {
         let header = ri == 0;
         out.push_str("<w:tr><w:trPr><w:cantSplit/>");
+        if let Some(h) = blk.row_heights.as_ref().and_then(|v| v.get(ri)) {
+            if *h > 0.0 {
+                out.push_str(&format!("<w:trHeight w:val=\"{}\" w:hRule=\"atLeast\"/>", (*h * 20.0) as i64));
+            }
+        }
         if header {
             out.push_str("<w:tblHeader/>");
         }
@@ -237,13 +300,141 @@ struct HeadingInfo {
     bookmark: String,
 }
 
+
+/// 流程图生成：DrawingML 形状纵向链 + 判断分支，整图缩放进一页内容区，
+/// 作为单个内联图形段落，Word 中不会被截断成两页。
+fn flow_xml(nodes: &[FlowNode], st: &PageSettings) -> String {
+    if nodes.is_empty() { return String::new(); }
+    let emu = |pt: f64| (pt * 12700.0) as i64;
+    let content_w = (21.0 - st.margin_left - st.margin_right) * 28.3465; // pt
+    let content_h = (29.7 - st.margin_top - st.margin_bottom) * 28.3465 - 80.0;
+    let node_h = |n: &FlowNode| if n.shape == "decision" { 48.0 } else { 34.5 };
+    let gap = 22.5;
+    let total_h: f64 = nodes.iter().map(|n| node_h(n) + gap).sum::<f64>() - gap + 6.0;
+    let scale = (content_h / total_h).min(1.0).max(0.3);
+    let canvas_w = content_w;
+    let canvas_h = total_h * scale;
+    let cx = canvas_w * 0.39;
+    let nw = 180.0 * scale.max(0.7);
+    let mut shapes = String::new();
+    let mut id = 5000usize;
+    let mut y = 3.0;
+    let text_box_sz = |text: &str, sz: i64| -> String {
+        let paras: String = text.split('\n').map(|line| format!(
+            "<w:p><w:pPr><w:jc w:val=\"center\"/></w:pPr><w:r><w:rPr>\
+<w:rFonts w:ascii=\"MiSans\" w:eastAsia=\"MiSans\" w:hAnsi=\"MiSans\"/>\
+<w:sz w:val=\"{sz}\"/><w:szCs w:val=\"{sz}\"/></w:rPr><w:t xml:space=\"preserve\">{}</w:t></w:r></w:p>",
+            esc(line))).collect();
+        format!("<wps:txbx><w:txbxContent>{paras}</w:txbxContent></wps:txbx>\
+<wps:bodyPr rot=\"0\" vert=\"horz\"><a:bodyPr wrap=\"square\" anchor=\"ctr\" anchorCtr=\"1\"/>\
+<a:lstStyle/></wps:bodyPr>")
+    };
+    let shape = |id: usize, prst: &str, x: f64, y: f64, w: f64, h: f64,
+                 fill: &str, line: &str, text: &str| -> String {
+        format!("<w:r><w:drawing><wp:anchor simplePos=\"0\" relativeHeight=\"{}\" \
+behindDoc=\"0\" locked=\"0\" layoutInCell=\"1\" allowOverlap=\"1\">\
+<wp:simplePos x=\"0\" y=\"0\"/>\
+<wp:positionH relativeFrom=\"column\"><wp:posOffset>{}</wp:posOffset></wp:positionH>\
+<wp:positionV relativeFrom=\"paragraph\"><wp:posOffset>{}</wp:posOffset></wp:positionV>\
+<wp:extent cx=\"{}\" cy=\"{}\"/><wp:effectExtent l=\"0\" t=\"0\" r=\"0\" b=\"0\"/>\
+<wp:wrapNone/><wp:docPr id=\"{}\" name=\"flow{}\"/>\
+<a:graphic xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\">\
+<a:graphicData uri=\"http://schemas.microsoft.com/office/word/2010/wordprocessingShape\">\
+<wps:wsp><wps:cNvSpPr><a:spLocks noChangeAspect=\"1\"/></wps:cNvSpPr>\
+<wps:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{}\" cy=\"{}\"/></a:xfrm>\
+<a:prstGeom prst=\"{prst}\"><a:avLst/></a:prstGeom>\
+<a:solidFill><a:srgbClr val=\"{fill}\"/></a:solidFill>\
+<a:ln w=\"19050\"><a:solidFill><a:srgbClr val=\"{line}\"/></a:solidFill></a:ln></wps:spPr>{}</wps:wsp>\
+</a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>",
+            251660000 + id, emu(x), emu(y), emu(w), emu(h), 6000 + id, id, emu(w), emu(h), text_box_sz(text, if fill == "FFFFFF" { 18 } else { 22 }))
+    };
+    let connector = |x1: f64, y1: f64, x2: f64, y2: f64, color: &str| -> String {
+        // 细矩形作线 + 三角作箭头，兼容 Word/WPS/LibreOffice
+        let vertical = (x2 - x1).abs() < (y2 - y1).abs();
+        let (lx, ly, lw, lh) = if vertical {
+            (x1 - 0.8, y1.min(y2), 1.6, (y2 - y1).abs())
+        } else {
+            (x1.min(x2), y1 - 0.8, (x2 - x1).abs(), 1.6)
+        };
+        let line = format!("<w:r><w:drawing><wp:anchor simplePos=\"0\" relativeHeight=\"251659000\" \
+behindDoc=\"0\" locked=\"0\" layoutInCell=\"1\" allowOverlap=\"1\"><wp:simplePos x=\"0\" y=\"0\"/>\
+<wp:positionH relativeFrom=\"column\"><wp:posOffset>{}</wp:posOffset></wp:positionH>\
+<wp:positionV relativeFrom=\"paragraph\"><wp:posOffset>{}</wp:posOffset></wp:positionV>\
+<wp:extent cx=\"{}\" cy=\"{}\"/><wp:effectExtent l=\"0\" t=\"0\" r=\"0\" b=\"0\"/><wp:wrapNone/>\
+<wp:docPr id=\"5901\" name=\"flowline\"/>\
+<a:graphic xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\">\
+<a:graphicData uri=\"http://schemas.microsoft.com/office/word/2010/wordprocessingShape\">\
+<wps:wsp><wps:cNvSpPr/><wps:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{}\" cy=\"{}\"/></a:xfrm>\
+<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom>\
+<a:solidFill><a:srgbClr val=\"{color}\"/></a:solidFill><a:ln><a:noFill/></a:ln></wps:spPr>\
+<wps:txbx><w:txbxContent><w:p/></w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp>\
+</a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>",
+            emu(lx), emu(ly), emu(lw), emu(lh), emu(lw), emu(lh));
+        let (ax, ay, rot) = if vertical {
+            (x2 - 4.5, y2 - 7.0, 5400000) // 向下
+        } else {
+            (x2 - 7.0, y2 - 4.5, 5400000 * 3) // 向右（三角默认向上，旋270? 用90*3）
+        };
+        let arrow = format!("<w:r><w:drawing><wp:anchor simplePos=\"0\" relativeHeight=\"251659001\" \
+behindDoc=\"0\" locked=\"0\" layoutInCell=\"1\" allowOverlap=\"1\"><wp:simplePos x=\"0\" y=\"0\"/>\
+<wp:positionH relativeFrom=\"column\"><wp:posOffset>{}</wp:posOffset></wp:positionH>\
+<wp:positionV relativeFrom=\"paragraph\"><wp:posOffset>{}</wp:posOffset></wp:positionV>\
+<wp:extent cx=\"{}\" cy=\"{}\"/><wp:effectExtent l=\"0\" t=\"0\" r=\"0\" b=\"0\"/><wp:wrapNone/>\
+<wp:docPr id=\"5902\" name=\"flowarrow\"/>\
+<a:graphic xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\">\
+<a:graphicData uri=\"http://schemas.microsoft.com/office/word/2010/wordprocessingShape\">\
+<wps:wsp><wps:cNvSpPr/><wps:spPr><a:xfrm rot=\"{rot}\"><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{}\" cy=\"{}\"/></a:xfrm>\
+<a:prstGeom prst=\"triangle\"><a:avLst/></a:prstGeom>\
+<a:solidFill><a:srgbClr val=\"{color}\"/></a:solidFill><a:ln><a:noFill/></a:ln></wps:spPr>\
+<wps:txbx><w:txbxContent><w:p/></w:txbxContent></wps:txbx><wps:bodyPr/></wps:wsp>\
+</a:graphicData></a:graphic></wp:anchor></w:drawing></w:r>",
+            emu(ax), emu(ay), emu(9.0), emu(9.0), emu(9.0), emu(9.0));
+        format!("{line}{arrow}")
+    };
+    for (i, n) in nodes.iter().enumerate() {
+        let h = node_h(n) * scale;
+        let top = y;
+        if i > 0 {
+            shapes.push_str(&connector(cx, top - gap * scale, cx, top - 1.5, "0B5FA5"));
+            if nodes[i - 1].shape == "decision" {
+                id += 1;
+                shapes.push_str(&shape(id, "rect", cx + 6.0, top - gap * scale, 22.0, 14.0,
+                    "FFFFFF", "FFFFFF", "是"));
+            }
+        }
+        let (prst, fill) = match n.shape.as_str() {
+            "start" | "end" => ("roundRect", "EEF4FB"),
+            "decision" => ("diamond", "FFF7E6"),
+            "document" => ("flowChartDocument", "EEF4FB"),
+            _ => ("rect", "EEF4FB"),
+        };
+        id += 1;
+        shapes.push_str(&shape(id, prst, cx - nw / 2.0, top, nw, h, fill, "0B5FA5", &n.text));
+        if n.shape == "decision" {
+            let bx = cx + nw / 2.0 + 48.0;
+            shapes.push_str(&connector(cx + nw / 2.0, top + h / 2.0, bx - 2.0, top + h / 2.0, "B3261E"));
+            id += 1;
+            shapes.push_str(&shape(id, "rect", cx + nw / 2.0 + 8.0, top + h / 2.0 - 16.0, 22.0, 14.0,
+                "FFFFFF", "FFFFFF", "否"));
+            id += 1;
+            shapes.push_str(&shape(id, "rect", bx, top + h / 2.0 - h / 2.0, 112.0, h,
+                "FDF0EF", "B3261E", n.branch.as_deref().unwrap_or("")));
+        }
+        y += h + gap * scale;
+    }
+    format!("<w:p><w:pPr><w:keepNext/><w:spacing w:line=\"{}\" w:lineRule=\"exact\"/></w:pPr>{shapes}<w:r><w:t> </w:t></w:r></w:p>",
+        (canvas_h * 20.0) as i64)
+}
+
 fn body_xml(model: &DocModel) -> (String, Vec<HeadingInfo>) {
+    let st = model.settings.clone().unwrap_or_default();
     let mut out = String::new();
     let mut headings: Vec<HeadingInfo> = Vec::new();
     let mut counters = [0usize; 4];
     let mut appendix_idx: i64 = -1;
     let mut table_count = 0;
     let mut appendix_table_count = 0;
+    let mut flow_count = 0;
     let mut bookmark_seq = 9000usize;
     // 母版标题样式 id：heading1=1, heading2=21, heading3=31, heading4=4
     let style_of = |lvl: usize| match lvl {
@@ -336,7 +527,15 @@ fn body_xml(model: &DocModel) -> (String, Vec<HeadingInfo>) {
                     &format!("{num}　{caption}"),
                     "<w:jc w:val=\"center\"/>",
                 ));
-                out.push_str(&data_table(blk.rows.as_deref().unwrap_or(&[])));
+                out.push_str(&data_table(blk, blk.rows.as_deref().unwrap_or(&[]), &st));
+                out.push_str(&para(Some("a8"), "", ""));
+            }
+            "flow" => {
+                flow_count += 1;
+                let caption = blk.caption.clone().unwrap_or_default();
+                out.push_str(&para(None, &format!("图{flow_count}　{caption}"),
+                    "<w:keepNext/><w:jc w:val=\"center\"/>"));
+                out.push_str(&flow_xml(blk.flow.as_deref().unwrap_or(&[]), &st));
                 out.push_str(&para(Some("a8"), "", ""));
             }
             "note" => {
@@ -496,7 +695,28 @@ fn transform_document(xml: &str, model: &DocModel) -> Result<String, String> {
     new_prefix.push_str(&toc_entries(&headings));
     new_prefix.push_str(&prefix[inner_sect..]);
 
-    Ok(format!("{new_prefix}{body}{sect}"))
+    let st = model.settings.clone().unwrap_or_default();
+    let tw = |cm: f64| (cm * 567.0) as i64;
+    let pg_mar = format!("<w:pgMar w:top=\"{}\" w:right=\"{}\" w:bottom=\"{}\" w:left=\"{}\" w:header=\"{}\" w:footer=\"{}\" w:gutter=\"0\"/>",
+        tw(st.margin_top), tw(st.margin_right), tw(st.margin_bottom), tw(st.margin_left),
+        tw(st.header_dist), tw(st.footer_dist));
+    let mut doc = format!("{new_prefix}{body}{sect}");
+    // 两节（封面目录节、正文节）页边距/页眉页脚距离同步
+    while let Some(start) = doc.find("<w:pgMar ") {
+        if let Some(end_rel) = doc[start..].find("/>") {
+            doc.replace_range(start..start + end_rel + 2, &pg_mar);
+            // 替换后继续找下一处（pg_mar 本身也含 <w:pgMar ，从其后继续）
+            let rest = doc[start + pg_mar.len()..].to_string();
+            if let Some(s2) = rest.find("<w:pgMar ") {
+                if let Some(e2) = rest[s2..].find("/>") {
+                    let abs = start + pg_mar.len() + s2;
+                    doc.replace_range(abs..abs + e2 + 2, &pg_mar);
+                }
+            }
+            break;
+        } else { break; }
+    }
+    Ok(doc)
 }
 
 fn transform_header(xml: &str, model: &DocModel) -> String {
@@ -542,7 +762,29 @@ pub fn build_docx(model: &DocModel, _style: &StylePreset) -> Result<Vec<u8>, Str
                 transform_document(&String::from_utf8_lossy(&data), model)?.into_bytes()
             }
             "word/header4.xml" => {
-                transform_header(&String::from_utf8_lossy(&data), model).into_bytes()
+                let mut h = transform_header(&String::from_utf8_lossy(&data), model);
+                let st = model.settings.clone().unwrap_or_default();
+                if (st.header_size - 14.0).abs() > 0.01 {
+                    // 页眉标题字号：标题段内的 sz 28 替换为设定值
+                    if let Some(pos) = h.find(&esc(&model.meta.title)) {
+                        let head = h[..pos].to_string();
+                        let tail = h[pos..].to_string();
+                        let sz = (st.header_size * 2.0) as i64;
+                        let head = head.replacen("<w:sz w:val=\"28\"/>",
+                            &format!("<w:sz w:val=\"{sz}\"/>"), 2);
+                        h = format!("{head}{tail}");
+                    }
+                }
+                h.into_bytes()
+            }
+            "word/footer4.xml" => {
+                let mut f = String::from_utf8_lossy(&data).to_string();
+                let st = model.settings.clone().unwrap_or_default();
+                if (st.footer_size - 12.0).abs() > 0.01 {
+                    let sz = (st.footer_size * 2.0) as i64;
+                    f = f.replace("<w:sz w:val=\"24\"/>", &format!("<w:sz w:val=\"{sz}\"/>"));
+                }
+                f.into_bytes()
             }
             "docProps/core.xml" => {
                 transform_core(&String::from_utf8_lossy(&data), model).into_bytes()
@@ -726,7 +968,7 @@ pub fn import_docx(path: &std::path::Path) -> Result<DocModel, String> {
                             text,
                             caption: None,
                             rows: None,
-                            ordered: None,
+                            ordered: None, flow: None, col_widths: None, row_heights: None, table_width: None,
                         });
                     }
                 }
@@ -762,7 +1004,7 @@ pub fn import_docx(path: &std::path::Path) -> Result<DocModel, String> {
                             text: String::new(),
                             caption: Some(caption),
                             rows: Some(std::mem::take(&mut rows)),
-                            ordered: None,
+                            ordered: None, flow: None, col_widths: None, row_heights: None, table_width: None,
                         });
                     }
                 }
@@ -818,5 +1060,6 @@ pub fn import_docx(path: &std::path::Path) -> Result<DocModel, String> {
         },
         style_id: "quanding".to_string(),
         blocks,
+        settings: None,
     })
 }

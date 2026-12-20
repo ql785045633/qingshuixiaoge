@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
-  Block, BlockKind, DocModel, Meta, RefEntry, STYLE_PRESETS, TEMPLATES,
-  b, computeNumbers, defaultMeta, headingLevel, isHeading, scanCitations, seedRefs, uid,
+  Block, BlockKind, DocModel, FlowNode, FlowShape, Meta, PageSettings, RefEntry, STYLE_PRESETS, TEMPLATES,
+  b, computeNumbers, defaultMeta, defaultSettings, headingLevel, isHeading, scanCitations, seedRefs, uid,
 } from './model';
 
 const inTauri = () => '__TAURI_INTERNALS__' in window;
@@ -17,7 +17,7 @@ function load<T>(key: string, fallback: () => T): T {
 
 const KIND_LABEL: Record<BlockKind, string> = {
   h1: '一级标题', h2: '二级标题', h3: '三级标题', h4: '四级标题',
-  p: '正文', list: '列表', table: '表格', note: '注释', appendix: '附录',
+  p: '正文', list: '列表', table: '表格', note: '注释', appendix: '附录', flow: '流程图',
 };
 
 export default function App() {
@@ -34,7 +34,7 @@ export default function App() {
   const [picker, setPicker] = useState<{ blockId: string; mode: 'ref' | 'xref' } | null>(null);
   const [pickerQuery, setPickerQuery] = useState('');
   const [showTemplates, setShowTemplates] = useState(false);
-  const [rightTab, setRightTab] = useState<'meta' | 'refs'>('meta');
+  const [rightTab, setRightTab] = useState<'meta' | 'refs' | 'page'>('meta');
   const [refQuery, setRefQuery] = useState('');
   const [newRef, setNewRef] = useState({ code: '', name: '', type: '程序文件' });
   const [backend, setBackend] = useState('');
@@ -45,6 +45,13 @@ export default function App() {
   const numbers = useMemo(() => computeNumbers(doc.blocks), [doc.blocks]);
   const headings = doc.blocks.filter((x) => isHeading(x.kind));
   const style = STYLE_PRESETS.find((s) => s.id === doc.styleId) ?? STYLE_PRESETS[0];
+  const settings: PageSettings = { ...defaultSettings(), ...(doc.settings ?? {}) };
+  const setSettings = (patch: Partial<PageSettings>) =>
+    setDoc((d) => ({ ...d, settings: { ...defaultSettings(), ...(d.settings ?? {}), ...patch } }));
+  const cm = (v: number) => v * 37.8;
+  const paperStyle: React.CSSProperties = {
+    padding: `${cm(settings.marginTop)}px ${cm(settings.marginRight)}px ${cm(settings.marginBottom)}px ${cm(settings.marginLeft)}px`,
+  };
   const citations = useMemo(() => scanCitations(doc.blocks), [doc.blocks]);
   const headingPage = useMemo(() => {
     const map = new Map<string, number>();
@@ -68,7 +75,8 @@ export default function App() {
   // 所见即所得分页：按纸面实际高度把正文块分到 A4 页，目录页码随之生成
   useEffect(() => {
     const raf = requestAnimationFrame(() => {
-      const CONTENT_H = 838; // A4 内容区高(px)：1123 - 上下边距152 - 页眉约92 - 页脚预留41
+      const st = { ...defaultSettings(), ...(doc.settings ?? {}) };
+      const CONTENT_H = 1123 - (st.marginTop + st.marginBottom) * 37.8 - 92 - 30;
       const result: string[][] = [];
       let cur: string[] = []; let used = 0;
       doc.blocks.forEach((blk, i) => {
@@ -85,7 +93,7 @@ export default function App() {
       setPages((old) => (JSON.stringify(old) === JSON.stringify(result) ? old : result));
     });
     return () => cancelAnimationFrame(raf);
-  }, [doc.blocks, doc.meta, zoom]);
+  }, [doc.blocks, doc.meta, doc.settings, zoom]);
 
   const say = (msg: string) => { setToast(msg); window.setTimeout(() => setToast(''), 4200); };
   const setMeta = (patch: Partial<Meta>) => setDoc((d) => ({ ...d, meta: { ...d.meta, ...patch } }));
@@ -104,7 +112,14 @@ export default function App() {
   const quickAdd = (kind: BlockKind) => {
     const extra: Partial<Block> = kind === 'table'
       ? { caption: '', rows: [['序号', '项目', '要求'], ['1', '', '']] }
-      : kind === 'list' ? { ordered: false } : {};
+      : kind === 'list' ? { ordered: false }
+      : kind === 'flow' ? { caption: '工作流程图', flow: [
+          { id: uid(), shape: 'start' as FlowShape, text: '开始' },
+          { id: uid(), shape: 'process' as FlowShape, text: '工序一' },
+          { id: uid(), shape: 'decision' as FlowShape, text: '检验合格？', branch: '返工处理' },
+          { id: uid(), shape: 'process' as FlowShape, text: '工序二' },
+          { id: uid(), shape: 'end' as FlowShape, text: '结束' },
+        ] } : {};
     insertAfter(selectedId, b(kind, '', extra));
   };
   const removeBlock = (id: string) => setBlocks(doc.blocks.filter((x) => x.id !== id));
@@ -168,7 +183,8 @@ export default function App() {
     const matched = citations
       .map((n) => refs.find((r) => r.name === n))
       .filter((r): r is RefEntry => !!r);
-    const source = matched.length ? matched : refs.filter((r) => r.code);
+    const raw = matched.length ? matched : refs.filter((r) => r.code);
+    const source = raw.filter((r, i) => raw.findIndex((x) => x.name === r.name) === i); // 一个条目只列一个引用文件
     if (!source.length) { say('引用库里还没有带编号的文件，先在右侧引用库添加'); return; }
     const rows = [['序号', '文件编号／文号', '文件名称'],
       ...source.map((r, i) => [String(i + 1), r.code, `《${r.name}》`])];
@@ -292,7 +308,7 @@ export default function App() {
 
       <div className="quickbar">
         <span className="qb-label">快速插入（在选中块之后）：</span>
-        {(['h1', 'h2', 'h3', 'h4', 'p', 'list', 'table', 'note', 'appendix'] as BlockKind[]).map((k) => (
+        {(['h1', 'h2', 'h3', 'h4', 'p', 'list', 'table', 'flow', 'note', 'appendix'] as BlockKind[]).map((k) => (
           <button key={k} onClick={() => quickAdd(k)}>＋{KIND_LABEL[k]}</button>
         ))}
         <span className="sep" />
@@ -342,7 +358,7 @@ export default function App() {
           <section className="editor paper-editor">
             <div className="paper-stack" style={{ zoom }}>
               {/* 第一页：封面（直接在纸面上改） */}
-              <div className="paper cover">
+              <div className="paper cover" style={paperStyle}>
                 <img src="./logo.png" alt="" className="cover-logo" />
                 <input className="cover-title cover-input" value={doc.meta.title}
                   placeholder="文件名称" onChange={(e) => setMeta({ title: e.target.value })} />
@@ -369,7 +385,7 @@ export default function App() {
 
               {/* 第二页起：目录（自动生成，页码为正文页码） */}
               {chunk(headings, 40).map((group, gi) => (
-                <div className="paper toc-paper" key={`toc${gi}`}>
+                <div className="paper toc-paper" key={`toc${gi}`} style={paperStyle}>
                   {gi === 0 && <div className="toc-title">目录</div>}
                   {group.map((h) => (
                     <div key={h.id} className={`toc-item lv${headingLevel(h.kind)}`}
@@ -389,10 +405,10 @@ export default function App() {
 
               {/* 正文页：页眉页脚、字体字号与导出一致，直接在纸面上编辑 */}
               {(pages.length ? pages : [doc.blocks.map((x) => x.id)]).map((ids, pi) => (
-                <div className="paper body-paper" key={`page${pi}`}>
-                  <div className="page-header">
+                <div className="paper body-paper" key={`page${pi}`} style={paperStyle}>
+                  <div className="page-header" style={{ marginTop: cm(settings.headerDist) - cm(settings.marginTop) }}>
                     <img src="./logo.png" alt="" />
-                    <div className="ph-title">{doc.meta.title}</div>
+                    <div className="ph-title" style={{ fontSize: `${settings.headerSize}pt` }}>{doc.meta.title}</div>
                     <table className="ph-meta"><tbody>
                       <tr><td>文件编号</td><td>{doc.meta.docNo}</td></tr>
                       <tr><td>版　本</td><td>{doc.meta.version}</td></tr>
@@ -427,6 +443,10 @@ export default function App() {
                           </div>
                           {blk.kind === 'table' ? (
                             <TableEditor blk={blk} num={numbers.get(blk.id) ?? ''}
+                              onChange={(patch) => patchBlock(blk.id, patch)} />
+                          ) : blk.kind === 'flow' ? (
+                            <FlowEditor blk={blk} num={numbers.get(blk.id) ?? ''}
+                              maxH={1123 - cm(settings.marginTop) - cm(settings.marginBottom) - 122}
                               onChange={(patch) => patchBlock(blk.id, patch)} />
                           ) : (
                             <div className={`pline ${blk.kind}`}>
@@ -465,7 +485,7 @@ export default function App() {
                       );
                     })}
                   </div>
-                  <div className="page-footer">{pi + 1} / {pages.length || 1}</div>
+                  <div className="page-footer" style={{ fontSize: `${settings.footerSize}pt`, bottom: cm(settings.footerDist) }}>{pi + 1} / {pages.length || 1}</div>
                 </div>
               ))}
               <button className="add-end" onClick={() => insertAfter(null, b('h1', ''))}>
@@ -480,8 +500,25 @@ export default function App() {
               <button className={rightTab === 'refs' ? 'on' : ''} onClick={() => setRightTab('refs')}>
                 引用文件库（{refs.length}）
               </button>
+              <button className={rightTab === 'page' ? 'on' : ''} onClick={() => setRightTab('page')}>页面</button>
             </div>
-            {rightTab === 'meta' ? (
+            {rightTab === 'page' ? (
+              <div className="meta-form">
+                <p className="meta-note">页边距、页眉页脚距离与大小，屏幕纸面和导出 Word 同步生效。母版默认：边距 2cm、页眉页脚距边 1.5cm。</p>
+                {([
+                  ['marginTop', '上边距 (cm)'], ['marginBottom', '下边距 (cm)'],
+                  ['marginLeft', '左边距 (cm)'], ['marginRight', '右边距 (cm)'],
+                  ['headerDist', '页眉距纸边 (cm)'], ['footerDist', '页脚距纸边 (cm)'],
+                  ['headerSize', '页眉标题字号 (pt)'], ['footerSize', '页脚页码字号 (pt)'],
+                ] as [keyof PageSettings, string][]).map(([key, label]) => (
+                  <label key={key}>{label}
+                    <input type="number" step="0.1" min="0" value={settings[key]}
+                      onChange={(e) => setSettings({ [key]: Number(e.target.value) || 0 } as Partial<PageSettings>)} />
+                  </label>
+                ))}
+                <button onClick={() => setSettings(defaultSettings())}>恢复母版默认</button>
+              </div>
+            ) : rightTab === 'meta' ? (
               <div className="meta-form">
                 <p className="meta-note">只填一次：封面、页眉、页脚、导出文件名和文档属性全部自动同步，不会再出现页眉标题与封面对不上的情况。</p>
                 {([
@@ -531,6 +568,10 @@ export default function App() {
                   </select>
                   <button className="primary" onClick={() => {
                     if (!newRef.name.trim()) { say('先填文件名称'); return; }
+                    if (refs.some((r) => r.name === newRef.name.trim()
+                      || (newRef.code && r.code === newRef.code))) {
+                      say('引用库里已有这个文件，一个条目只能有一个引用文件'); return;
+                    }
                     setRefs([...refs, { id: uid(), ...newRef, name: newRef.name.trim() }]);
                     setNewRef({ code: '', name: '', type: newRef.type });
                   }}>加入引用库</button>
@@ -595,14 +636,151 @@ function AutoTextarea(props: {
   );
 }
 
+const FLOW_SHAPES: [FlowShape, string][] = [
+  ['start', '开始'], ['process', '工序'], ['decision', '判断'], ['document', '文档'], ['end', '结束'],
+];
+
+/** 流程图绘制：纵向链 + 判断分支，整图缩放进一页，永不截断成两页 */
+function FlowEditor({ blk, num, maxH, onChange }: {
+  blk: Block; num: string; maxH: number; onChange: (patch: Partial<Block>) => void;
+}) {
+  const nodes = blk.flow ?? [];
+  const [sel, setSel] = useState<string | null>(null);
+  const W = 642, CX = 250, NW = 240;
+  const nodeH = (n: FlowNode) => (n.shape === 'decision' ? 64 : 46);
+  const GAP = 30;
+  const totalH = nodes.reduce((a, n) => a + nodeH(n) + GAP, 0) - GAP + 8;
+  const scale = Math.min(1, Math.max(0.35, (maxH - 34) / totalH));
+  let y = 4;
+  const placed = nodes.map((n) => { const top = y; y += nodeH(n) + GAP; return { n, top, h: nodeH(n) }; });
+  const patchNode = (id: string, patch: Partial<FlowNode>) =>
+    onChange({ flow: nodes.map((n) => (n.id === id ? { ...n, ...patch } : n)) });
+  const selNode = nodes.find((n) => n.id === sel);
+  const shapeEl = (n: FlowNode, top: number, h: number) => {
+    const x = CX - NW / 2;
+    const common = { fill: n.shape === 'decision' ? '#fff7e6' : '#eef4fb', stroke: '#0b5fa5', strokeWidth: 1.6 };
+    switch (n.shape) {
+      case 'start': case 'end':
+        return <rect x={x} y={top} width={NW} height={h} rx={h / 2} {...common} />;
+      case 'decision':
+        return <polygon points={`${CX},${top} ${CX + NW / 2},${top + h / 2} ${CX},${top + h} ${CX - NW / 2},${top + h / 2}`} {...common} />;
+      case 'document':
+        return <path d={`M${x},${top} H${x + NW} V${top + h - 10} Q${CX},${top + h + 8} ${x},${top + h - 10} Z`} {...common} />;
+      default:
+        return <rect x={x} y={top} width={NW} height={h} rx={4} {...common} />;
+    }
+  };
+  return (
+    <div className="flow-editor">
+      <div className="caption-row paper-caption">
+        <span>{num}</span>
+        <input placeholder="图题，如：生产工艺流程图" value={blk.caption ?? ''}
+          onChange={(e) => onChange({ caption: e.target.value })} />
+      </div>
+      {selNode && (
+        <div className="flow-tools">
+          <select value={selNode.shape}
+            onChange={(e) => patchNode(selNode.id, { shape: e.target.value as FlowShape })}>
+            {FLOW_SHAPES.map(([v, label]) => <option key={v} value={v}>{label}</option>)}
+          </select>
+          <button onClick={() => {
+            const i = nodes.findIndex((n) => n.id === selNode.id);
+            const next = [...nodes];
+            next.splice(i + 1, 0, { id: uid(), shape: 'process', text: '新工序' });
+            onChange({ flow: next });
+          }}>＋节点</button>
+          <button onClick={() => {
+            const i = nodes.findIndex((n) => n.id === selNode.id);
+            if (i > 0) { const next = [...nodes]; [next[i - 1], next[i]] = [next[i], next[i - 1]]; onChange({ flow: next }); }
+          }}>↑</button>
+          <button onClick={() => {
+            const i = nodes.findIndex((n) => n.id === selNode.id);
+            if (i < nodes.length - 1) { const next = [...nodes]; [next[i + 1], next[i]] = [next[i], next[i + 1]]; onChange({ flow: next }); }
+          }}>↓</button>
+          <button className="danger" onClick={() => onChange({ flow: nodes.filter((n) => n.id !== selNode.id) })}>删节点</button>
+          <span className="flow-hint">点节点改文字；判断节点右侧是「否」分支</span>
+        </div>
+      )}
+      <svg width={W} height={totalH * scale} viewBox={`0 0 ${W} ${totalH}`} className="flow-svg">
+        <defs>
+          <marker id={`arr-${blk.id}`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M0,0 L10,5 L0,10 z" fill="#0b5fa5" />
+          </marker>
+        </defs>
+        {placed.map(({ n, top, h }, i) => (
+          <g key={n.id} onClick={() => setSel(n.id)} className={sel === n.id ? 'flow-sel' : ''}>
+            {i > 0 && (
+              <line x1={CX} y1={top - GAP} x2={CX} y2={top - 2} stroke="#0b5fa5" strokeWidth={1.6}
+                markerEnd={`url(#arr-${blk.id})`} />
+            )}
+            {placed[i - 1]?.n.shape === 'decision' && (
+              <text x={CX + 8} y={top - GAP / 2 + 4} fontSize={12} fill="#0b5fa5">是</text>
+            )}
+            {shapeEl(n, top, h)}
+            <foreignObject x={CX - NW / 2 + 14} y={top + 4} width={NW - 28} height={h - 8}>
+              <textarea className="flow-text" value={n.text} rows={2}
+                onChange={(e) => patchNode(n.id, { text: e.target.value })}
+                onFocus={() => setSel(n.id)} />
+            </foreignObject>
+            {n.shape === 'decision' && (
+              <g>
+                <line x1={CX + NW / 2} y1={top + h / 2} x2={CX + NW / 2 + 62} y2={top + h / 2}
+                  stroke="#b3261e" strokeWidth={1.6} markerEnd={`url(#arr-${blk.id})`} />
+                <text x={CX + NW / 2 + 22} y={top + h / 2 - 6} fontSize={12} fill="#b3261e">否</text>
+                <rect x={CX + NW / 2 + 64} y={top + h / 2 - 23} width={150} height={46} rx={4}
+                  fill="#fdf0ef" stroke="#b3261e" strokeWidth={1.4} />
+                <foreignObject x={CX + NW / 2 + 72} y={top + h / 2 - 19} width={134} height={38}>
+                  <textarea className="flow-text" value={n.branch ?? ''} rows={2} placeholder="分支处理"
+                    onChange={(e) => patchNode(n.id, { branch: e.target.value })}
+                    onFocus={() => setSel(n.id)} />
+                </foreignObject>
+              </g>
+            )}
+          </g>
+        ))}
+      </svg>
+    </div>
+  );
+}
+
 function TableEditor({ blk, num, onChange }: {
   blk: Block; num: string; onChange: (patch: Partial<Block>) => void;
 }) {
   const rows = blk.rows ?? [['']];
+  const cols = rows[0]?.length ?? 1;
+  const widths = blk.colWidths && blk.colWidths.length === cols
+    ? blk.colWidths : Array(cols).fill(1 / cols);
   const setCell = (r: number, c: number, v: string) => {
     const next = rows.map((row) => [...row]);
     next[r][c] = v;
     onChange({ rows: next });
+  };
+  const dragCol = (c: number) => (e: React.MouseEvent) => {
+    e.preventDefault();
+    const startX = e.clientX; const start = [...widths];
+    const tableW = (e.currentTarget as HTMLElement).closest('table')?.clientWidth ?? 642;
+    const move = (ev: MouseEvent) => {
+      const delta = (ev.clientX - startX) / tableW;
+      const next = [...start];
+      next[c] = Math.max(0.05, start[c] + delta);
+      if (c + 1 < cols) next[c + 1] = Math.max(0.05, start[c + 1] - delta);
+      const sum = next.reduce((a, x) => a + x, 0);
+      onChange({ colWidths: next.map((x) => x / sum) });
+    };
+    const up = () => { window.removeEventListener('mousemove', move); window.removeEventListener('mouseup', up); };
+    window.addEventListener('mousemove', move); window.addEventListener('mouseup', up);
+  };
+  const dragRow = (r: number) => (e: React.MouseEvent) => {
+    e.preventDefault();
+    const startY = e.clientY;
+    const start = blk.rowHeights?.[r] ?? 24;
+    const move = (ev: MouseEvent) => {
+      const heights = [...(blk.rowHeights ?? [])];
+      heights[r] = Math.max(16, Math.round(start + (ev.clientY - startY) * 0.75));
+      onChange({ rowHeights: heights });
+    };
+    const up = () => { window.removeEventListener('mousemove', move); window.removeEventListener('mouseup', up); };
+    window.addEventListener('mousemove', move); window.addEventListener('mouseup', up);
   };
   return (
     <div className="table-editor">
@@ -610,24 +788,33 @@ function TableEditor({ blk, num, onChange }: {
         <span>{num}</span>
         <input placeholder="表题，如：规范性引用文件" value={blk.caption ?? ''}
           onChange={(e) => onChange({ caption: e.target.value })} />
+        <label className="tbl-w">表宽
+          <input type="range" min={40} max={100} value={blk.tableWidth ?? 100}
+            onChange={(e) => onChange({ tableWidth: Number(e.target.value) })} />
+          {blk.tableWidth ?? 100}%
+        </label>
         <button onClick={() => onChange({ rows: [...rows, rows[0].map(() => '')] })}>＋行</button>
-        <button onClick={() => onChange({ rows: rows.map((r) => [...r, '']) })}>＋列</button>
+        <button onClick={() => onChange({ rows: rows.map((r) => [...r, '']), colWidths: undefined })}>＋列</button>
         <button onClick={() => rows.length > 1 && onChange({ rows: rows.slice(0, -1) })}>－行</button>
-        <button onClick={() => rows[0].length > 1 && onChange({ rows: rows.map((r) => r.slice(0, -1)) })}>－列</button>
+        <button onClick={() => rows[0].length > 1 && onChange({ rows: rows.map((r) => r.slice(0, -1)), colWidths: undefined })}>－列</button>
       </div>
-      <table>
+      <table style={{ width: `${blk.tableWidth ?? 100}%`, margin: '0 auto', tableLayout: 'fixed' }}>
+        <colgroup>{widths.map((w, i) => <col key={i} style={{ width: `${w * 100}%` }} />)}</colgroup>
         <tbody>
           {rows.map((row, r) => (
-            <tr key={r}>
+            <tr key={r} style={blk.rowHeights?.[r] ? { height: `${blk.rowHeights[r]}pt` } : undefined}>
               {row.map((cell, c) => (
                 <td key={c} className={r === 0 ? 'th' : ''}>
                   <textarea value={cell} rows={1} onChange={(e) => setCell(r, c, e.target.value)} />
+                  {c < cols - 1 && <span className="col-drag" title="拖动调列宽" onMouseDown={dragCol(c)} />}
+                  {c === 0 && <span className="row-drag" title="拖动调行高" onMouseDown={dragRow(r)} />}
                 </td>
               ))}
             </tr>
           ))}
         </tbody>
       </table>
+      <div className="tbl-hint">拖列边线调列宽、拖行底线调行高，导出 Word 同步</div>
     </div>
   );
 }
