@@ -1,0 +1,263 @@
+// 荃鼎程序文件生成器 · 数据模型、模板与编号计算
+// 与 Rust 后端 src-tauri/src/docx.rs 共用同一份 JSON 结构，改字段两边同步。
+
+export type BlockKind = 'h1' | 'h2' | 'h3' | 'h4' | 'p' | 'list' | 'table' | 'note' | 'appendix';
+
+export interface Block {
+  id: string;
+  kind: BlockKind;
+  text: string;
+  /** table 专用：表题（不含自动编号，如「规范性引用文件」） */
+  caption?: string;
+  /** table 专用：行列数据，第一行是表头 */
+  rows?: string[][];
+  /** list 专用：true 为数字列表，false 为圆点列表 */
+  ordered?: boolean;
+}
+
+export interface Revision {
+  version: string;
+  date: string;
+  content: string;
+  author: string;
+}
+
+export interface Meta {
+  docNo: string;        // 文件编号，如 QD-QP-01 / QD-WI-010
+  title: string;        // 文件名称（封面、页眉、文件名、文档属性全部取这里）
+  docType: string;      // 程序文件 / 作业指导书 / 管理规范 / 记录表单
+  version: string;
+  department: string;   // 归口/制定部门
+  effectiveDate: string;
+  author: string;       // 编制
+  reviewer: string;     // 审核
+  approver: string;     // 批准
+  company: string;
+  companyEn: string;
+  revisions: Revision[];
+}
+
+export interface StylePreset {
+  id: string;
+  name: string;
+  bodyFont: string;
+  headingFont: string;
+  bodySize: number;     // pt
+  h1Size: number;
+  h2Size: number;
+  h3Size: number;
+  lineSpacing: number;  // 倍
+  firstLineIndent: boolean;
+}
+
+// 样式固定为母版原样，不提供改版式选项（用户定版：除表格美化外不改模板设置）
+export const STYLE_PRESETS: StylePreset[] = [
+  {
+    id: 'quanding', name: '荃鼎母版原样',
+    bodyFont: 'MiSans', headingFont: 'MiSans Demibold',
+    bodySize: 12, h1Size: 14, h2Size: 12, h3Size: 12,
+    lineSpacing: 1, firstLineIndent: false,
+  },
+];
+
+export interface RefEntry {
+  id: string;
+  code: string;   // 文件编号 / 文号，可空
+  name: string;   // 文件名称（不带书名号）
+  type: string;   // 程序文件 / 作业指导书 / 记录表单 / 法规标准
+}
+
+export interface DocModel {
+  meta: Meta;
+  styleId: string;
+  blocks: Block[];
+}
+
+let seq = 0;
+export const uid = () => `b${Date.now().toString(36)}${(seq++).toString(36)}`;
+
+export const b = (kind: BlockKind, text = '', extra: Partial<Block> = {}): Block =>
+  ({ id: uid(), kind, text, ...extra });
+
+export const defaultMeta = (): Meta => ({
+  docNo: 'QD-QP-',
+  title: '',
+  docType: '程序文件',
+  version: '1.0',
+  department: '品质部',
+  effectiveDate: new Date().toISOString().slice(0, 10),
+  author: '', reviewer: '', approver: '',
+  company: '东莞市荃鼎医疗用品有限公司',
+  companyEn: 'Dongguan Quanding Medical Supplies Co., Ltd',
+  revisions: [{ version: '1.0', date: new Date().toISOString().slice(0, 10), content: '首次发布', author: '' }],
+});
+
+/** 引用文件库种子：荃鼎常用程序文件 + 常用法规，编号未知留空，用户在界面里补。 */
+export const seedRefs = (): RefEntry[] => [
+  ['QD-QM-01', '质量手册', '程序文件'],
+  ['', '文件控制程序', '程序文件'],
+  ['', '记录控制程序', '程序文件'],
+  ['', '管理评审控制程序', '程序文件'],
+  ['', '内部审核控制程序', '程序文件'],
+  ['', '不合格品控制程序', '程序文件'],
+  ['', '纠正和预防措施控制程序', '程序文件'],
+  ['', '产品召回控制程序', '程序文件'],
+  ['', '设计开发控制程序', '程序文件'],
+  ['', '采购控制程序', '程序文件'],
+  ['', '生产过程控制程序', '程序文件'],
+  ['', '检验控制程序', '程序文件'],
+  ['', '标识和可追溯性控制程序', '程序文件'],
+  ['', '医疗器械唯一标识管理规范', '作业指导书'],
+  ['QD-WI-010', '医疗器械标签校正检验规范', '作业指导书'],
+  ['国务院令第739号', '医疗器械监督管理条例', '法规标准'],
+  ['国家药监局2019年第66号公告', '医疗器械唯一标识系统规则', '法规标准'],
+  ['GB/T 19001—2016', '质量管理体系 要求', '法规标准'],
+  ['ISO 13485:2016', '医疗器械 质量管理体系 用于法规的要求', '法规标准'],
+].map(([code, name, type]) => ({ id: uid(), code, name, type }));
+
+// ---------- 模板：一键生成标准骨架 ----------
+
+export interface Template {
+  id: string;
+  name: string;
+  docType: string;
+  docNoHint: string;
+  make: () => Block[];
+}
+
+export const TEMPLATES: Template[] = [
+  {
+    id: 'qp', name: '程序文件（QP）', docType: '程序文件', docNoHint: 'QD-QP-',
+    make: () => [
+      b('h1', '目的'),
+      b('p', '为……，特制定本程序。'),
+      b('h1', '适用范围'),
+      b('p', '本程序适用于……。'),
+      b('h1', '职责'),
+      b('h2', '品质部'),
+      b('p', '负责……。'),
+      b('h2', '相关部门'),
+      b('p', '负责……。'),
+      b('h1', '工作程序'),
+      b('h2', '总则'),
+      b('p', ''),
+      b('h2', '实施步骤'),
+      b('list', '第一步：\n第二步：\n第三步：', { ordered: true }),
+      b('h2', '异常处理'),
+      b('p', '出现异常时，按《不合格品控制程序》处理。'),
+      b('h1', '相关文件'),
+      b('p', '《文件控制程序》'),
+      b('p', '《记录控制程序》'),
+      b('h1', '记录表单'),
+      b('table', '', { caption: '记录表单清单', rows: [['序号', '表单编号', '表单名称', '保存部门', '保存期限'], ['1', '', '', '', '']] }),
+    ],
+  },
+  {
+    id: 'wi', name: '作业指导书 / 规范（WI）', docType: '作业指导书', docNoHint: 'QD-WI-',
+    make: () => [
+      b('h1', '目的'),
+      b('p', '本规范规定了……的技术要求、操作方法与判定规则。'),
+      b('h1', '适用范围'),
+      b('p', '本规范适用于……。'),
+      b('h1', '规范性引用文件'),
+      b('p', '下列文件中的条款通过本规范的引用而成为本规范的条款。凡是注日期的引用文件，仅注日期的版本适用；凡是不注日期的引用文件，其最新版本（包括所有的修改单）适用。'),
+      b('table', '', { caption: '规范性引用文件', rows: [['序号', '文件编号／文号', '文件名称'], ['1', '', '']] }),
+      b('h1', '术语和定义'),
+      b('p', '下列术语和定义适用于本规范。'),
+      b('h2', '术语一'),
+      b('p', ''),
+      b('h1', '职责'),
+      b('h2', '生产部'),
+      b('p', '负责……。'),
+      b('h2', '品质部'),
+      b('p', '负责……。'),
+      b('h1', '要求'),
+      b('h2', '作业前准备'),
+      b('p', ''),
+      b('h2', '作业步骤'),
+      b('list', '（1）\n（2）\n（3）', { ordered: false }),
+      b('h2', '检验与判定'),
+      b('table', '', { caption: '检验项目、方法与判定基准', rows: [['序号', '检验项目', '判定基准', '检验方法与器具', '缺陷等级'], ['1', '', '', '', '']] }),
+      b('h1', '记录与保存'),
+      b('p', '本规范形成的记录须真实、及时、可追溯。记录保存期限不少于产品有效期满后2年，且自生产之日起不少于5年。'),
+      b('h1', '相关文件'),
+      b('p', '《文件控制程序》'),
+      b('p', '《记录控制程序》'),
+      b('appendix', '记录表'),
+      b('table', '', { caption: '记录表', rows: [['记录项', '填写内容'], ['', ''], ['', '']] }),
+    ],
+  },
+  {
+    id: 'mgmt', name: '管理制度', docType: '管理制度', docNoHint: 'QD-GL-',
+    make: () => [
+      b('h1', '总则'),
+      b('p', '为加强……管理，依据《文件控制程序》及公司有关规定，制定本制度。'),
+      b('h1', '管理职责'),
+      b('p', ''),
+      b('h1', '管理内容'),
+      b('h2', ''),
+      b('p', ''),
+      b('h1', '检查与考核'),
+      b('p', ''),
+      b('h1', '附则'),
+      b('p', '本制度由归口部门负责解释，自生效之日起执行。'),
+    ],
+  },
+  {
+    id: 'blank', name: '空白文件', docType: '程序文件', docNoHint: 'QD-',
+    make: () => [b('h1', ''), b('p', '')],
+  },
+];
+
+// ---------- 编号计算：标题 1 / 1.1 / 1.1.1，附录 A/B，表 1 / 表 A.1 ----------
+
+export interface Numbered {
+  /** 标题编号或表编号，无编号为空串 */
+  num: string;
+}
+
+export function computeNumbers(blocks: Block[]): Map<string, string> {
+  const out = new Map<string, string>();
+  const counters = [0, 0, 0, 0];
+  let appendixIdx = -1;
+  let tableCount = 0;
+  let appendixTableCount = 0;
+  for (const blk of blocks) {
+    if (blk.kind === 'appendix') {
+      appendixIdx++;
+      appendixTableCount = 0;
+      out.set(blk.id, `附录${String.fromCharCode(65 + appendixIdx)}`);
+    } else if (blk.kind.startsWith('h')) {
+      const lvl = Number(blk.kind[1]) - 1;
+      counters[lvl]++;
+      for (let i = lvl + 1; i < 4; i++) counters[i] = 0;
+      out.set(blk.id, counters.slice(0, lvl + 1).join('.'));
+    } else if (blk.kind === 'table') {
+      if (appendixIdx >= 0) {
+        appendixTableCount++;
+        out.set(blk.id, `表${String.fromCharCode(65 + appendixIdx)}.${appendixTableCount}`);
+      } else {
+        tableCount++;
+        out.set(blk.id, `表${tableCount}`);
+      }
+    }
+  }
+  return out;
+}
+
+export const isHeading = (k: BlockKind) => k.startsWith('h') || k === 'appendix';
+export const headingLevel = (k: BlockKind) => (k === 'appendix' ? 1 : Number(k[1] || 1));
+
+/** 扫描正文里《…》引用的文件名称（去重、保序） */
+export function scanCitations(blocks: Block[]): string[] {
+  const seen: string[] = [];
+  for (const blk of blocks) {
+    const texts = [blk.text, ...(blk.rows ?? []).flat()];
+    for (const t of texts) {
+      for (const m of t.matchAll(/《([^》]{1,60})》/g)) {
+        if (!seen.includes(m[1])) seen.push(m[1]);
+      }
+    }
+  }
+  return seen;
+}
