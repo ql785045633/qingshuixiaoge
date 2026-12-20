@@ -1,0 +1,20 @@
+name: Build Windows
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: dtolnay/rust-toolchain@stable
+      - run: npm ci
+      - name: Build Chinese font subset
+        run: |
+          pip install fonttools
+          curl.exe -L -o noto.otf https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf
+          New-Item -ItemType Directory -Force public/fonts | Out-Null
+          python -m fontTools.subset noto.otf --text-file=scripts/gb2312-charset.txt --output-file=public/fonts/noto-sc-subset.otf --layout-features="*"
+      - run: npm run tauri build
+      - uses: actions/upload-artifact@v4
+        with: { name: quanding-cad-preview-windows, path: src-tauri/target/release/bundle/ }
