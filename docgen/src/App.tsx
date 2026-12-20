@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
   Block, BlockKind, DocModel, FlowNode, FlowShape, Meta, PageSettings, RefEntry, STYLE_PRESETS, TEMPLATES,
-  b, computeNumbers, defaultMeta, defaultSettings, headingLevel, isHeading, scanCitations, seedRefs, uid,
+  b, colName, computeNumbers, defaultMeta, defaultSettings, evalCell, headingLevel, isHeading, scanCitations, seedRefs, uid,
 } from './model';
 
 const inTauri = () => '__TAURI_INTERNALS__' in window;
@@ -17,7 +17,7 @@ function load<T>(key: string, fallback: () => T): T {
 
 const KIND_LABEL: Record<BlockKind, string> = {
   h1: '一级标题', h2: '二级标题', h3: '三级标题', h4: '四级标题',
-  p: '正文', list: '列表', table: '表格', note: '注释', appendix: '附录', flow: '流程图',
+  p: '正文', list: '列表', table: '表格', note: '注释', appendix: '附录', flow: '流程图', sheet: 'Excel表',
 };
 
 export default function App() {
@@ -112,6 +112,12 @@ export default function App() {
   const quickAdd = (kind: BlockKind) => {
     const extra: Partial<Block> = kind === 'table'
       ? { caption: '', rows: [['序号', '项目', '要求'], ['1', '', '']] }
+      : kind === 'sheet' ? { caption: '数据表', sheetName: 'Sheet1', rows: [
+          ['序号', '项目', '数量', '单价', '金额'],
+          ['1', '', '0', '0', '=C2*D2'],
+          ['2', '', '0', '0', '=C3*D3'],
+          ['', '合计', '', '', '=SUM(E2:E3)'],
+        ] }
       : kind === 'list' ? { ordered: false }
       : kind === 'flow' ? { caption: '工作流程图', flow: [
           { id: uid(), shape: 'start' as FlowShape, text: '开始' },
@@ -249,6 +255,22 @@ export default function App() {
     } catch (e) { say(`导入失败：${e}`); }
   };
 
+  const exportXlsx = async (blk: Block) => {
+    if (!inTauri()) { say('导出 Excel 需要在桌面版里运行'); return; }
+    try {
+      const path = await invoke<string | null>('export_xlsx', { block: blk });
+      if (path) say(`Excel 已导出：${path}`);
+    } catch (e) { say(`导出失败：${e}`); }
+  };
+  const importXlsx = async () => {
+    if (!inTauri()) { say('导入 Excel 请用桌面版'); return; }
+    try {
+      const blk = await invoke<Block | null>('import_xlsx');
+      if (!blk) return;
+      insertAfter(selectedId, { ...blk, id: uid() });
+      say(`已导入 Excel「${blk.sheetName || blk.caption}」，可在纸面上调整后导出`);
+    } catch (e) { say(`导入失败：${e}`); }
+  };
   const onBlockKey = (e: React.KeyboardEvent, blk: Block) => {
     if (e.ctrlKey && ['1', '2', '3', '4'].includes(e.key)) {
       e.preventDefault(); setKind(blk.id, `h${e.key}` as BlockKind); return;
@@ -295,6 +317,7 @@ export default function App() {
             )}
           </div>
           <button onClick={importDocx}>导入 DOCX</button>
+          <button onClick={importXlsx}>导入 Excel</button>
           <button onClick={openProject}>打开项目</button>
           <button onClick={saveProject}>保存项目</button>
           <span className="zoom-ctl">
@@ -308,7 +331,7 @@ export default function App() {
 
       <div className="quickbar">
         <span className="qb-label">快速插入（在选中块之后）：</span>
-        {(['h1', 'h2', 'h3', 'h4', 'p', 'list', 'table', 'flow', 'note', 'appendix'] as BlockKind[]).map((k) => (
+        {(['h1', 'h2', 'h3', 'h4', 'p', 'list', 'table', 'flow', 'sheet', 'note', 'appendix'] as BlockKind[]).map((k) => (
           <button key={k} onClick={() => quickAdd(k)}>＋{KIND_LABEL[k]}</button>
         ))}
         <span className="sep" />
@@ -444,6 +467,10 @@ export default function App() {
                           {blk.kind === 'table' ? (
                             <TableEditor blk={blk} num={numbers.get(blk.id) ?? ''}
                               onChange={(patch) => patchBlock(blk.id, patch)} />
+                          ) : blk.kind === 'sheet' ? (
+                            <SheetEditor blk={blk} num={numbers.get(blk.id) ?? ''}
+                              onChange={(patch) => patchBlock(blk.id, patch)}
+                              onExport={() => exportXlsx(blk)} />
                           ) : blk.kind === 'flow' ? (
                             <FlowEditor blk={blk} num={numbers.get(blk.id) ?? ''}
                               maxH={1123 - cm(settings.marginTop) - cm(settings.marginBottom) - 122}
@@ -739,6 +766,98 @@ function FlowEditor({ blk, num, maxH, onChange }: {
           </g>
         ))}
       </svg>
+    </div>
+  );
+}
+
+
+/** Excel 模块：网格预览、公式计算、列宽行高调整、导出 xlsx */
+function SheetEditor({ blk, num, onChange, onExport }: {
+  blk: Block; num: string; onChange: (patch: Partial<Block>) => void; onExport: () => void;
+}) {
+  const rows = blk.rows ?? [['']];
+  const cols = Math.max(...rows.map((r) => r.length), 1);
+  const widths = blk.colWidths && blk.colWidths.length === cols
+    ? blk.colWidths : Array(cols).fill(1 / cols);
+  const [focus, setFocus] = useState<string | null>(null);
+  const setCell = (r: number, c: number, v: string) => {
+    const next = rows.map((row) => [...row]);
+    while (next[r].length < cols) next[r].push('');
+    next[r][c] = v;
+    onChange({ rows: next });
+  };
+  const dragCol = (c: number) => (e: React.MouseEvent) => {
+    e.preventDefault();
+    const startX = e.clientX; const start = [...widths];
+    const tableW = (e.currentTarget as HTMLElement).closest('table')?.clientWidth ?? 642;
+    const move = (ev: MouseEvent) => {
+      const delta = (ev.clientX - startX) / tableW;
+      const next = [...start];
+      next[c] = Math.max(0.04, start[c] + delta);
+      if (c + 1 < cols) next[c + 1] = Math.max(0.04, start[c + 1] - delta);
+      const sum = next.reduce((a, x) => a + x, 0);
+      onChange({ colWidths: next.map((x) => x / sum) });
+    };
+    const up = () => { window.removeEventListener('mousemove', move); window.removeEventListener('mouseup', up); };
+    window.addEventListener('mousemove', move); window.addEventListener('mouseup', up);
+  };
+  const dragRow = (r: number) => (e: React.MouseEvent) => {
+    e.preventDefault();
+    const startY = e.clientY; const start = blk.rowHeights?.[r] ?? 20;
+    const move = (ev: MouseEvent) => {
+      const heights = [...(blk.rowHeights ?? [])];
+      heights[r] = Math.max(14, Math.round(start + (ev.clientY - startY) * 0.75));
+      onChange({ rowHeights: heights });
+    };
+    const up = () => { window.removeEventListener('mousemove', move); window.removeEventListener('mouseup', up); };
+    window.addEventListener('mousemove', move); window.addEventListener('mouseup', up);
+  };
+  return (
+    <div className="sheet-editor">
+      <div className="caption-row paper-caption">
+        <span>{num}</span>
+        <input placeholder="表题" value={blk.caption ?? ''}
+          onChange={(e) => onChange({ caption: e.target.value })} />
+        <span className="sheet-tools">
+          <input className="sheet-name" value={blk.sheetName ?? 'Sheet1'} title="工作表名"
+            onChange={(e) => onChange({ sheetName: e.target.value })} />
+          <button onClick={() => onChange({ rows: [...rows, Array(cols).fill('')] })}>＋行</button>
+          <button onClick={() => onChange({ rows: rows.map((r) => [...r, '']), colWidths: undefined })}>＋列</button>
+          <button onClick={() => rows.length > 1 && onChange({ rows: rows.slice(0, -1) })}>－行</button>
+          <button onClick={() => cols > 1 && onChange({ rows: rows.map((r) => r.slice(0, -1)), colWidths: undefined })}>－列</button>
+          <button className="primary" onClick={onExport}>导出 Excel</button>
+        </span>
+      </div>
+      <table className="sheet-grid" style={{ tableLayout: 'fixed' }}>
+        <colgroup><col style={{ width: 34 }} />{widths.map((w, i) =>
+          <col key={i} style={{ width: `calc((100% - 34px) * ${w})` }} />)}</colgroup>
+        <thead>
+          <tr><th className="sheet-corner" />{Array.from({ length: cols }, (_, c) => (
+            <th key={c} className="sheet-colhead">{colName(c)}
+              {c < cols - 1 && <span className="col-drag" onMouseDown={dragCol(c)} />}
+            </th>))}</tr>
+        </thead>
+        <tbody>
+          {rows.map((row, r) => (
+            <tr key={r} style={blk.rowHeights?.[r] ? { height: `${blk.rowHeights[r]}pt` } : undefined}>
+              <th className="sheet-rowhead">{r + 1}
+                <span className="row-drag" onMouseDown={dragRow(r)} /></th>
+              {Array.from({ length: cols }, (_, c) => {
+                const key = `${r},${c}`;
+                const raw = row[c] ?? '';
+                return (
+                  <td key={c} className={r === 0 ? 'th' : ''}>
+                    <input value={focus === key ? raw : evalCell(rows, r, c)}
+                      onFocus={() => setFocus(key)} onBlur={() => setFocus(null)}
+                      onChange={(e) => setCell(r, c, e.target.value)} />
+                  </td>
+                );
+              })}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <div className="tbl-hint">公式如 =SUM(E2:E3)、=C2*D2；拖列头边线调列宽、行号底线调行高；导出 Word 时按计算结果成表</div>
     </div>
   );
 }

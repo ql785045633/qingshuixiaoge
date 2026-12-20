@@ -1,7 +1,7 @@
 // 荃鼎程序文件生成器 · 数据模型、模板与编号计算
 // 与 Rust 后端 src-tauri/src/docx.rs 共用同一份 JSON 结构，改字段两边同步。
 
-export type BlockKind = 'h1' | 'h2' | 'h3' | 'h4' | 'p' | 'list' | 'table' | 'note' | 'appendix' | 'flow';
+export type BlockKind = 'h1' | 'h2' | 'h3' | 'h4' | 'p' | 'list' | 'table' | 'note' | 'appendix' | 'flow' | 'sheet';
 
 export type FlowShape = 'start' | 'process' | 'decision' | 'document' | 'end';
 export interface FlowNode { id: string; shape: FlowShape; text: string; branch?: string; }
@@ -22,6 +22,8 @@ export interface Block {
   colWidths?: number[];
   rowHeights?: number[];
   tableWidth?: number;
+  /** sheet 专用：工作表名 */
+  sheetName?: string;
 }
 
 export interface PageSettings {
@@ -256,7 +258,7 @@ export function computeNumbers(blocks: Block[]): Map<string, string> {
     } else if (blk.kind === 'flow') {
       flowCount++;
       out.set(blk.id, `图${flowCount}`);
-    } else if (blk.kind === 'table') {
+    } else if (blk.kind === 'table' || blk.kind === 'sheet') {
       if (appendixIdx >= 0) {
         appendixTableCount++;
         out.set(blk.id, `表${String.fromCharCode(65 + appendixIdx)}.${appendixTableCount}`);
@@ -284,4 +286,90 @@ export function scanCitations(blocks: Block[]): string[] {
     }
   }
   return seen;
+}
+
+
+// ---------- Excel 公式计算：=SUM(A1:A3) / =A1+B1*2 / AVERAGE/MAX/MIN/COUNT ----------
+export function colName(c: number): string {
+  let n = c + 1, out = '';
+  while (n > 0) { const m = (n - 1) % 26; out = String.fromCharCode(65 + m) + out; n = Math.floor((n - 1) / 26); }
+  return out;
+}
+function cellRef(ref: string): [number, number] | null {
+  const m = ref.match(/^\$?([A-Z]+)\$?(\d+)$/i);
+  if (!m) return null;
+  let c = 0;
+  for (const ch of m[1].toUpperCase()) c = c * 26 + (ch.charCodeAt(0) - 64);
+  return [Number(m[2]) - 1, c - 1];
+}
+export function evalCell(rows: string[][], r: number, c: number, seen = new Set<string>()): string {
+  const raw = rows[r]?.[c] ?? '';
+  if (!raw.startsWith('=')) return raw;
+  const key = `${r},${c}`;
+  if (seen.has(key)) return '#循环引用';
+  seen.add(key);
+  try {
+    const val = evalFormula(raw.slice(1), rows, seen);
+    return Number.isInteger(val) ? String(val) : String(Math.round(val * 10000) / 10000);
+  } catch { return '#公式错误'; }
+}
+function numAt(rows: string[][], r: number, c: number, seen: Set<string>): number {
+  const v = parseFloat(evalCell(rows, r, c, new Set(seen)));
+  return Number.isNaN(v) ? 0 : v;
+}
+function evalFormula(expr: string, rows: string[][], seen: Set<string>): number {
+  let i = 0;
+  const peek = () => expr[i] ?? '';
+  const parseExpr = (): number => {
+    let v = parseTerm();
+    while (peek() === '+' || peek() === '-') { const op = expr[i++]; const t = parseTerm(); v = op === '+' ? v + t : v - t; }
+    return v;
+  };
+  const parseTerm = (): number => {
+    let v = parseFactor();
+    while (peek() === '*' || peek() === '/') { const op = expr[i++]; const t = parseFactor(); v = op === '*' ? v * t : v / t; }
+    return v;
+  };
+  const parseFactor = (): number => {
+    while (peek() === ' ') i++;
+    if (peek() === '(') { i++; const v = parseExpr(); if (peek() === ')') i++; return v; }
+    if (peek() === '-') { i++; return -parseFactor(); }
+    const rest = expr.slice(i);
+    const fn = rest.match(/^(SUM|AVERAGE|MAX|MIN|COUNT)\s*\(/i);
+    if (fn) {
+      i += fn[0].length;
+      const vals: number[] = [];
+      for (;;) {
+        const range = expr.slice(i).match(/^\$?[A-Z]+\$?\d+\s*:\s*\$?[A-Z]+\$?\d+/i);
+        if (range) {
+          const [a, b] = range[0].split(':').map((x) => cellRef(x.trim())!);
+          for (let r = Math.min(a[0], b[0]); r <= Math.max(a[0], b[0]); r++)
+            for (let c = Math.min(a[1], b[1]); c <= Math.max(a[1], b[1]); c++)
+              vals.push(numAt(rows, r, c, seen));
+          i += range[0].length;
+        } else vals.push(parseExpr());
+        while (peek() === ' ') i++;
+        if (peek() === ',') { i++; continue; }
+        if (peek() === ')') i++;
+        break;
+      }
+      const name = fn[1].toUpperCase();
+      if (name === 'SUM') return vals.reduce((a, x) => a + x, 0);
+      if (name === 'COUNT') return vals.length;
+      if (name === 'MAX') return Math.max(...vals);
+      if (name === 'MIN') return Math.min(...vals);
+      return vals.reduce((a, x) => a + x, 0) / Math.max(1, vals.length);
+    }
+    const ref = rest.match(/^\$?[A-Z]+\$?\d+/i);
+    if (ref && cellRef(ref[0])) {
+      const [r, c] = cellRef(ref[0])!;
+      i += ref[0].length;
+      return numAt(rows, r, c, seen);
+    }
+    const num = rest.match(/^\d+(\.\d+)?/);
+    if (num) { i += num[0].length; return parseFloat(num[0]); }
+    throw new Error('bad formula');
+  };
+  const v = parseExpr();
+  return v;
 }

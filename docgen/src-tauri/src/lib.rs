@@ -1,6 +1,7 @@
 mod docx;
+mod xlsx;
 
-use docx::{DocModel, StylePreset};
+use docx::{Block, DocModel, StylePreset};
 use tauri_plugin_dialog::DialogExt;
 
 #[tauri::command]
@@ -100,6 +101,29 @@ async fn import_docx(app: tauri::AppHandle) -> Result<Option<DocModel>, String> 
     Ok(Some(docx::import_docx(&path)?))
 }
 
+/// 导出 Excel：纯 Rust 生成 xlsx，不依赖 Office/WPS
+#[tauri::command]
+async fn export_xlsx(app: tauri::AppHandle, block: Block) -> Result<Option<String>, String> {
+    let bytes = xlsx::build_xlsx(&block)?;
+    let name = sanitize_file_name(&format!("{}.xlsx",
+        block.caption.clone().filter(|c| !c.trim().is_empty())
+            .unwrap_or_else(|| block.sheet_name.clone().unwrap_or_else(|| "数据表".into()))));
+    let Some(path) = app.dialog().file().add_filter("Excel 工作簿", &["xlsx"])
+        .set_file_name(&name).blocking_save_file() else { return Ok(None); };
+    let path = path.into_path().map_err(|e| e.to_string())?;
+    std::fs::write(&path, &bytes).map_err(|e| format!("写入文件失败：{e}"))?;
+    Ok(Some(path.display().to_string()))
+}
+
+/// 导入 Excel：纯 Rust 解析 xlsx，不依赖 Office/WPS
+#[tauri::command]
+async fn import_xlsx(app: tauri::AppHandle) -> Result<Option<Block>, String> {
+    let Some(path) = app.dialog().file().add_filter("Excel 工作簿", &["xlsx"])
+        .blocking_pick_file() else { return Ok(None); };
+    let path = path.into_path().map_err(|e| e.to_string())?;
+    Ok(Some(xlsx::import_xlsx(&path)?))
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -108,7 +132,9 @@ pub fn run() {
             export_docx,
             save_project,
             open_project,
-            import_docx
+            import_docx,
+            export_xlsx,
+            import_xlsx
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

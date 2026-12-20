@@ -31,6 +31,8 @@ pub struct Block {
     pub row_heights: Option<Vec<f64>>,
     #[serde(default)]
     pub table_width: Option<f64>,
+    #[serde(default)]
+    pub sheet_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -530,6 +532,24 @@ fn body_xml(model: &DocModel) -> (String, Vec<HeadingInfo>) {
                 out.push_str(&data_table(blk, blk.rows.as_deref().unwrap_or(&[]), &st));
                 out.push_str(&para(Some("a8"), "", ""));
             }
+            "sheet" => {
+                let num = if appendix_idx >= 0 {
+                    appendix_table_count += 1;
+                    format!("表{}.{}", (b'A' + appendix_idx as u8) as char, appendix_table_count)
+                } else {
+                    table_count += 1;
+                    format!("表{table_count}")
+                };
+                let caption = blk.caption.clone().unwrap_or_default();
+                out.push_str(&para(None, &format!("{num}　{caption}"), "<w:jc w:val=\"center\"/>"));
+                let raw_rows = blk.rows.clone().unwrap_or_default();
+                let computed: Vec<Vec<String>> = raw_rows.iter().enumerate().map(|(r, row)|
+                    row.iter().enumerate().map(|(c, _)|
+                        crate::xlsx::eval_cell(&raw_rows, r, c, &mut std::collections::HashSet::new())
+                    ).collect()).collect();
+                out.push_str(&data_table(blk, &computed, &st));
+                out.push_str(&para(Some("a8"), "", ""));
+            }
             "flow" => {
                 flow_count += 1;
                 let caption = blk.caption.clone().unwrap_or_default();
@@ -968,7 +988,7 @@ pub fn import_docx(path: &std::path::Path) -> Result<DocModel, String> {
                             text,
                             caption: None,
                             rows: None,
-                            ordered: None, flow: None, col_widths: None, row_heights: None, table_width: None,
+                            ordered: None, flow: None, col_widths: None, row_heights: None, table_width: None, sheet_name: None,
                         });
                     }
                 }
@@ -1004,7 +1024,7 @@ pub fn import_docx(path: &std::path::Path) -> Result<DocModel, String> {
                             text: String::new(),
                             caption: Some(caption),
                             rows: Some(std::mem::take(&mut rows)),
-                            ordered: None, flow: None, col_widths: None, row_heights: None, table_width: None,
+                            ordered: None, flow: None, col_widths: None, row_heights: None, table_width: None, sheet_name: None,
                         });
                     }
                 }

@@ -224,3 +224,17 @@ input, select, textarea { font: inherit; }
 .row-drag:hover { background: rgba(11,95,165,.25); }
 .tbl-hint { font-size: 11px; color: #a3b1c2; text-align: right; opacity: 0; }
 .pblk:hover .tbl-hint { opacity: 1; }
+
+/* Excel 模块 */
+.sheet-grid { width: 100%; border-collapse: collapse; font-size: 11pt; }
+.sheet-grid th, .sheet-grid td { border: 1px solid #b9c6d6; padding: 0; position: relative; }
+.sheet-colhead, .sheet-rowhead, .sheet-corner { background: #eef1f5; color: #51637a; font-weight: 600;
+  text-align: center; font-size: 11px; padding: 3px 0; }
+.sheet-grid td.th { background: #dce9f5; font-weight: 600; }
+.sheet-grid td input { width: 100%; border: none; outline: none; background: transparent;
+  font-family: inherit; font-size: 11pt; padding: 4px 7px; }
+.sheet-grid td input:focus { background: #fffbe6; box-shadow: inset 0 0 0 2px #0b5fa5; }
+.sheet-tools { display: inline-flex; gap: 4px; align-items: center; opacity: 0; }
+.pblk:hover .sheet-tools, .pblk.sel .sheet-tools { opacity: 1; }
+.sheet-tools button { padding: 2px 8px; font-size: 12px; }
+.sheet-name { width: 90px; border: 1px solid #c4cedb; border-radius: 5px; padding: 3px 7px; font-size: 12px; }
