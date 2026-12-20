@@ -18,12 +18,13 @@ self.onmessage = async (e) => {
       self.postMessage({ ok: false, error: 'OpenCascade 解析失败，文件可能损坏或不是有效的 STEP/IGES。' });
       return;
     }
+    // occt-import-js 返回的是普通 JS 数组，必须先转 TypedArray 才能 transfer
     const meshes = result.meshes.map((m) => ({
       name: m.name || '零件',
       color: m.color || null,
-      position: m.attributes.position.array,
-      normal: m.attributes.normal ? m.attributes.normal.array : null,
-      index: m.index.array,
+      position: new Float32Array(m.attributes.position.array),
+      normal: m.attributes.normal ? new Float32Array(m.attributes.normal.array) : null,
+      index: new Uint32Array(m.index.array),
     }));
     const transfer = [];
     for (const m of meshes) {
