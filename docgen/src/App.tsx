@@ -15,6 +15,27 @@ function load<T>(key: string, fallback: () => T): T {
   return fallback();
 }
 
+export const LIST_STYLES: [string, string][] = [
+  ['paren', '（1）（2）（3）'], ['num', '1. 2. 3.'], ['alpha', 'a. b. c.'],
+  ['alphaParen', 'a) b) c)'], ['cn', '一、二、三、'], ['roman', 'i. ii. iii.'],
+  ['bullet', '· 项目符号'], ['dash', '— 破折号'],
+];
+export function listPrefix(style: string | undefined, ordered: boolean | undefined, i: number): string {
+  const cn = ['一','二','三','四','五','六','七','八','九','十','十一','十二','十三','十四','十五','十六','十七','十八','十九','二十'];
+  const roman = ['i','ii','iii','iv','v','vi','vii','viii','ix','x','xi','xii','xiii','xiv','xv','xvi','xvii','xviii','xix','xx'];
+  const alpha = String.fromCharCode(97 + (i % 26));
+  switch (style ?? (ordered ? 'paren' : 'bullet')) {
+    case 'num': return `${i + 1}.`;
+    case 'alpha': return `${alpha}.`;
+    case 'alphaParen': return `${alpha})`;
+    case 'cn': return `${cn[i] ?? i + 1}、`;
+    case 'roman': return `${roman[i] ?? i + 1}.`;
+    case 'dash': return '—';
+    case 'bullet': return '·';
+    default: return `（${i + 1}）`;
+  }
+}
+
 const KIND_LABEL: Record<BlockKind, string> = {
   h1: '一级标题', h2: '二级标题', h3: '三级标题', h4: '四级标题',
   p: '正文', list: '列表', table: '表格', note: '注释', appendix: '附录', flow: '流程图', sheet: 'Excel表',
@@ -535,7 +556,7 @@ export default function App() {
                               {blk.kind === 'list' && (
                                 <span className="plist-nums">
                                   {blk.text.split('\n').map((_, i) => (
-                                    <span key={i}>{blk.ordered ? `（${i + 1}）` : '·'}</span>
+                                    <span key={i}>{listPrefix(blk.listStyle, blk.ordered, i)}</span>
                                   ))}
                                 </span>
                               )}
@@ -555,10 +576,13 @@ export default function App() {
                             </div>
                           )}
                           {blk.kind === 'list' && (
-                            <label className="list-opt">
-                              <input type="checkbox" checked={!!blk.ordered}
-                                onChange={(e) => patchBlock(blk.id, { ordered: e.target.checked })} />
-                              数字编号（1. 2. 3.）
+                            <label className="list-opt">项目符号
+                              <select value={blk.listStyle ?? (blk.ordered ? 'paren' : 'bullet')}
+                                onChange={(e) => patchBlock(blk.id, { listStyle: e.target.value })}>
+                                {LIST_STYLES.map(([v, label]) =>
+                                  <option key={v} value={v}>{label}</option>)}
+                              </select>
+                              <span className="flow-hint">每个项目占一行，回车换下一项，编号自动续</span>
                             </label>
                           )}
                         </div>

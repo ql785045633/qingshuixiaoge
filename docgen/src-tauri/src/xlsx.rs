@@ -351,7 +351,7 @@ pub fn import_xlsx(path: &std::path::Path) -> Result<Block, String> {
         text: String::new(),
         caption: Some(sheet_name.clone()),
         rows: Some(rows),
-        ordered: None,
+        ordered: None, list_style: None,
         flow: None,
         col_widths,
         row_heights: Some(row_heights),

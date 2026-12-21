@@ -16,6 +16,8 @@ export interface Block {
   rows?: string[][];
   /** list 专用：true 为数字列表，false 为圆点列表 */
   ordered?: boolean;
+  /** 项目符号样式：paren/num/alpha/alphaParen/cn/roman/bullet/dash */
+  listStyle?: string;
   /** flow 专用：流程图节点（纵向链，判断节点带右侧分支） */
   flow?: FlowNode[];
   /** table 专用：列宽比例（和为1）、行高(pt)、表宽(%) */

@@ -24,6 +24,8 @@ pub struct Block {
     #[serde(default)]
     pub ordered: Option<bool>,
     #[serde(default)]
+    pub list_style: Option<String>,
+    #[serde(default)]
     pub flow: Option<Vec<FlowNode>>,
     #[serde(default)]
     pub col_widths: Option<Vec<f64>>,
@@ -563,10 +565,22 @@ fn body_xml(model: &DocModel) -> (String, Vec<HeadingInfo>) {
                     .filter(|s| !s.trim().is_empty())
                     .enumerate()
                 {
-                    let prefix = if blk.ordered.unwrap_or(false) {
-                        format!("（{}）", i + 1)
-                    } else {
-                        "·　".to_string()
+                    let style = blk.list_style.as_deref()
+                        .unwrap_or(if blk.ordered.unwrap_or(false) { "paren" } else { "bullet" });
+                    let cn = ["一", "二", "三", "四", "五", "六", "七", "八", "九", "十",
+                        "十一", "十二", "十三", "十四", "十五", "十六", "十七", "十八", "十九", "二十"];
+                    let roman = ["i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x",
+                        "xi", "xii", "xiii", "xiv", "xv", "xvi", "xvii", "xviii", "xix", "xx"];
+                    let alpha = ((b'a' + (i % 26) as u8) as char).to_string();
+                    let prefix = match style {
+                        "num" => format!("{}.　", i + 1),
+                        "alpha" => format!("{alpha}.　"),
+                        "alphaParen" => format!("{alpha})　"),
+                        "cn" => format!("{}、", cn.get(i).unwrap_or(&"")),
+                        "roman" => format!("{}.　", roman.get(i).unwrap_or(&"")),
+                        "dash" => "—　".to_string(),
+                        "bullet" => "·　".to_string(),
+                        _ => format!("（{}）", i + 1),
                     };
                     out.push_str(&para(Some("a8"), &format!("{prefix}{}", item.trim()), ""));
                 }
@@ -1045,7 +1059,7 @@ pub fn import_docx(path: &std::path::Path) -> Result<DocModel, String> {
                             text,
                             caption: None,
                             rows: None,
-                            ordered: None, flow: None, col_widths: None, row_heights: None, table_width: None, sheet_name: None, font_family: None, font_size: None,
+                            ordered: None, list_style: None, flow: None, col_widths: None, row_heights: None, table_width: None, sheet_name: None, font_family: None, font_size: None,
                         });
                     }
                 }
@@ -1081,7 +1095,7 @@ pub fn import_docx(path: &std::path::Path) -> Result<DocModel, String> {
                             text: String::new(),
                             caption: Some(caption),
                             rows: Some(std::mem::take(&mut rows)),
-                            ordered: None, flow: None, col_widths: None, row_heights: None, table_width: None, sheet_name: None, font_family: None, font_size: None,
+                            ordered: None, list_style: None, flow: None, col_widths: None, row_heights: None, table_width: None, sheet_name: None, font_family: None, font_size: None,
                         });
                     }
                 }
