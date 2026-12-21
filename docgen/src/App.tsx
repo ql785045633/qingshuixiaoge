@@ -18,7 +18,9 @@ function load<T>(key: string, fallback: () => T): T {
 export const LIST_STYLES: [string, string][] = [
   ['paren', '（1）（2）（3）'], ['num', '1. 2. 3.'], ['alpha', 'a. b. c.'],
   ['alphaParen', 'a) b) c)'], ['cn', '一、二、三、'], ['roman', 'i. ii. iii.'],
-  ['bullet', '· 项目符号'], ['dash', '— 破折号'],
+  ['bullet', '· 项目符号'], ['dash', '— 破折号'], ['arrow', '→ 箭头'],
+  ['dot', '● 实心圆点'], ['circle', '○ 空心圆点'], ['star', '★ 星号'],
+  ['starOutline', '☆ 空心星号'], ['check', '✓ 对勾'], ['diamond', '◆ 菱形'], ['square', '■ 方块'],
 ];
 export function listPrefix(style: string | undefined, ordered: boolean | undefined, i: number): string {
   const cn = ['一','二','三','四','五','六','七','八','九','十','十一','十二','十三','十四','十五','十六','十七','十八','十九','二十'];
@@ -31,6 +33,14 @@ export function listPrefix(style: string | undefined, ordered: boolean | undefin
     case 'cn': return `${cn[i] ?? i + 1}、`;
     case 'roman': return `${roman[i] ?? i + 1}.`;
     case 'dash': return '—';
+    case 'arrow': return '→';
+    case 'dot': return '●';
+    case 'circle': return '○';
+    case 'star': return '★';
+    case 'starOutline': return '☆';
+    case 'check': return '✓';
+    case 'diamond': return '◆';
+    case 'square': return '■';
     case 'bullet': return '·';
     default: return `（${i + 1}）`;
   }
