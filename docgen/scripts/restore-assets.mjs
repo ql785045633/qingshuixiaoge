@@ -11,6 +11,10 @@ const targets = {
   'icon.png': ['icon.png'],
   'template.docx': ['src-tauri/assets/template.docx'],
 };
+if (!existsSync(join(root, 'assets-b64'))) {
+  console.log('assets-b64 not present, using existing binary assets');
+  process.exit(0);
+}
 for (const f of readdirSync(join(root, 'assets-b64'))) {
   if (!f.endsWith('.b64')) continue;
   const rel = f.slice(0, -4).replaceAll('__', '/');

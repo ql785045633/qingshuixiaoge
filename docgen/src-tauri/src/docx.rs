@@ -182,10 +182,178 @@ const TPL_DEPARTMENT: &str = "品质部";
 const TPL_DATE: &str = "2026.11.10";
 
 fn esc(s: &str) -> String {
-    s.replace('&', "&amp;")
+    // 先剔除 XML 1.0 不允许的控制字符，避免粘贴内容让 Word 提示修复
+    let cleaned: String = s
+        .chars()
+        .filter(|c| *c == '\t' || *c == '\n' || *c == '\r' || (*c as u32) >= 0x20)
+        .collect();
+    cleaned
+        .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+}
+
+/// 导出前必填校验：封面/页眉要用的字段缺一不可，缺了明确报出来，不生成半成品
+pub fn validate_meta(model: &DocModel) -> Result<(), String> {
+    let m = &model.meta;
+    let mut missing: Vec<&str> = Vec::new();
+    if m.title.trim().is_empty() { missing.push("文件名称"); }
+    if m.doc_no.trim().is_empty() { missing.push("文件编号"); }
+    if m.version.trim().is_empty() { missing.push("版本"); }
+    if m.department.trim().is_empty() { missing.push("归口部门"); }
+    if m.effective_date.trim().is_empty() { missing.push("生效日期"); }
+    if !missing.is_empty() {
+        return Err(format!("导出前请先填写：{}", missing.join("、")));
+    }
+    if m.doc_no.chars().any(|c| c.is_whitespace()) {
+        return Err("文件编号不能带空格".to_string());
+    }
+    let d = m.effective_date.trim().replace('.', "-");
+    let parts: Vec<&str> = d.split('-').collect();
+    let ok_date = parts.len() == 3
+        && parts[0].len() == 4
+        && parts.iter().all(|x| x.chars().all(|c| c.is_ascii_digit()))
+        && parts[1].parse::<u32>().map(|v| (1..=12).contains(&v)).unwrap_or(false)
+        && parts[2].parse::<u32>().map(|v| (1..=31).contains(&v)).unwrap_or(false);
+    if !ok_date {
+        return Err(format!("生效日期格式不对：「{}」，应为 YYYY-MM-DD", m.effective_date));
+    }
+    Ok(())
+}
+
+fn now_iso_utc() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86400);
+    let rem = secs.rem_euclid(86400);
+    let (hh, mm, ss) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    // Howard Hinnant civil_from_days
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if mo <= 2 { y + 1 } else { y };
+    format!("{y:04}-{mo:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
+}
+
+/// 封面签名格：母版是签名图，界面填的姓名以印刷体补在签名图后，所见即所得
+fn insert_sign_name(prefix: &mut String, label: &str, name: &str) {
+    let name = name.trim();
+    if name.is_empty() { return; }
+    let Some(label_pos) = prefix.find(&format!(">{label}<")) else { return };
+    // 标签格段落结束之后，下一个段落就是签名格
+    let Some(first_end) = prefix[label_pos..].find("</w:p>") else { return };
+    let after_label = label_pos + first_end + "</w:p>".len();
+    let Some(rel) = prefix[after_label..].find("</w:p>") else { return };
+    let insert_at = after_label + rel;
+    let run = format!(
+        "<w:r><w:rPr><w:rFonts w:ascii=\"MiSans Demibold\" w:eastAsia=\"MiSans Demibold\" \
+w:hAnsi=\"MiSans Demibold\" w:hint=\"eastAsia\"/><w:sz w:val=\"24\"/><w:szCs w:val=\"24\"/></w:rPr>\
+<w:t xml:space=\"preserve\"> {}</w:t></w:r>",
+        esc(name)
+    );
+    prefix.insert_str(insert_at, &run);
+}
+
+/// 封面底部公司中英文名：占用目录前最后一个空段，与屏幕封面页脚一致
+fn insert_company(prefix: &mut String, model: &DocModel) {
+    let m = &model.meta;
+    if m.company.trim().is_empty() && m.company_en.trim().is_empty() { return; }
+    let Some(toc_pos) = prefix.find("<w:t>目录</w:t>") else { return };
+    let Some(toc_para) = prefix[..toc_pos].rfind("<w:p ") else { return };
+    // 目录段之前最后一个空段落
+    let mut search_end = toc_para;
+    let mut target: Option<(usize, usize)> = None;
+    while let Some(start) = prefix[..search_end].rfind("<w:p ") {
+        if let Some(end_rel) = prefix[start..toc_para].find("</w:p>") {
+            let end = start + end_rel + "</w:p>".len();
+            if !prefix[start..end].contains("<w:t") {
+                target = Some((start, end));
+                break;
+            }
+        }
+        if start == 0 { break; }
+        search_end = start;
+    }
+    let Some((start, end)) = target else { return };
+    let mut lines = String::new();
+    if !m.company.trim().is_empty() {
+        lines.push_str(&format!(
+            "<w:r><w:rPr><w:rFonts w:ascii=\"MiSans Demibold\" w:eastAsia=\"MiSans Demibold\" \
+w:hAnsi=\"MiSans Demibold\" w:hint=\"eastAsia\"/><w:sz w:val=\"28\"/><w:szCs w:val=\"28\"/></w:rPr>\
+<w:t xml:space=\"preserve\">{}</w:t></w:r>",
+            esc(m.company.trim())
+        ));
+    }
+    if !m.company_en.trim().is_empty() {
+        lines.push_str(&format!(
+            "<w:r><w:br/></w:r><w:r><w:rPr><w:rFonts w:ascii=\"MiSans\" w:eastAsia=\"MiSans\" \
+w:hAnsi=\"MiSans\"/><w:sz w:val=\"21\"/><w:szCs w:val=\"21\"/></w:rPr>\
+<w:t xml:space=\"preserve\">{}</w:t></w:r>",
+            esc(m.company_en.trim())
+        ));
+    }
+    let para = format!(
+        "<w:p><w:pPr><w:jc w:val=\"center\"/><w:rPr><w:rFonts w:hint=\"eastAsia\"/></w:rPr></w:pPr>{lines}</w:p>"
+    );
+    prefix.replace_range(start..end, &para);
+}
+
+/// 修订记录页：插在目录之前，屏幕预览与导出一致；无修订记录则不生成此页
+fn revision_xml(model: &DocModel) -> String {
+    let revs: Vec<&Revision> = model
+        .meta
+        .revisions
+        .iter()
+        .filter(|r| !(r.version.trim().is_empty() && r.date.trim().is_empty()
+            && r.content.trim().is_empty() && r.author.trim().is_empty()))
+        .collect();
+    if revs.is_empty() { return String::new(); }
+    let st = model.settings.clone().unwrap_or_default();
+    let mut rows: Vec<Vec<String>> = vec![vec![
+        "版本".into(), "日期".into(), "修订内容".into(), "修订人".into(),
+    ]];
+    for r in revs {
+        rows.push(vec![
+            r.version.clone(),
+            r.date.replace('-', "."),
+            r.content.clone(),
+            r.author.clone(),
+        ]);
+    }
+    let blk = Block {
+        id: "revisions".into(),
+        kind: "table".into(),
+        text: String::new(),
+        caption: None,
+        rows: Some(rows),
+        ordered: None,
+        list_style: None,
+        flow: None,
+        col_widths: Some(vec![0.14, 0.2, 0.46, 0.2]),
+        row_heights: None,
+        table_width: Some(100.0),
+        sheet_name: None,
+        font_family: None,
+        font_size: None,
+    };
+    format!(
+        "<w:p><w:pPr><w:pageBreakBefore/><w:jc w:val=\"center\"/><w:spacing w:after=\"240\"/>\
+<w:rPr><w:rFonts w:ascii=\"MiSans Demibold\" w:eastAsia=\"MiSans Demibold\" w:hAnsi=\"MiSans Demibold\" \
+w:hint=\"eastAsia\"/><w:sz w:val=\"28\"/><w:szCs w:val=\"28\"/></w:rPr></w:pPr>\
+<w:r><w:rPr><w:rFonts w:ascii=\"MiSans Demibold\" w:eastAsia=\"MiSans Demibold\" \
+w:hAnsi=\"MiSans Demibold\" w:hint=\"eastAsia\"/><w:sz w:val=\"28\"/><w:szCs w:val=\"28\"/></w:rPr>\
+<w:t>修订记录</w:t></w:r></w:p>{}",
+        data_table(&blk, blk.rows.as_deref().unwrap_or(&[]), &st)
+    )
 }
 
 /// 只做 **加粗** 标记拆分，不写字体字号——全部由母版样式决定
@@ -487,6 +655,50 @@ behindDoc=\"0\" locked=\"0\" layoutInCell=\"1\" allowOverlap=\"1\"><wp:simplePos
         (canvas_h * 20.0) as i64)
 }
 
+/// 标题只取文字：去掉用户手写的「1 / 4.1 / 4.1.1 / 一、/ 第一章」等编号，
+/// 编号由母版标题样式的多级列表自动生成，写进正文会让目录出现「1 1 目的」。
+fn title_only(s: &str) -> String {
+    let t = s.trim();
+    let is_sep = |c: char| {
+        c.is_ascii_digit()
+            || c == '.'
+            || c == '．'
+            || c == '。'
+            || c == '、'
+            || c == ' '
+            || c == '\u{3000}'
+            || c == '('
+            || c == ')'
+            || c == '（'
+            || c == '）'
+            || c == '-'
+            || c == '_'
+    };
+    let mut seen_digit = false;
+    let mut cut = 0usize;
+    for (i, c) in t.char_indices() {
+        if is_sep(c) {
+            if c.is_ascii_digit() {
+                seen_digit = true;
+            }
+            cut = i + c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let mut rest = if seen_digit { t[cut..].trim() } else { t };
+    if rest.starts_with('第') {
+        if let Some(pos) = rest.find(['章', '节']) {
+            let head = &rest[..pos];
+            if head.chars().any(|c| c.is_ascii_digit() || "一二三四五六七八九十".contains(c)) {
+                rest = rest[pos + '章'.len_utf8()..]
+                    .trim_start_matches([' ', '\u{3000}', '、', '.', '。']);
+            }
+        }
+    }
+    if rest.is_empty() { t.to_string() } else { rest.to_string() }
+}
+
 fn body_xml(model: &DocModel) -> (String, Vec<HeadingInfo>) {
     let st = model.settings.clone().unwrap_or_default();
     let mut out = String::new();
@@ -519,18 +731,31 @@ fn body_xml(model: &DocModel) -> (String, Vec<HeadingInfo>) {
                     .join(".");
                 bookmark_seq += 1;
                 let bookmark = format!("_TocGen{bookmark_seq}");
+                let title = title_only(&blk.text);
                 headings.push(HeadingInfo {
                     num,
-                    text: blk.text.clone(),
+                    text: title.clone(),
                     lvl,
                     bookmark: bookmark.clone(),
                 });
+                // 标题样式基于 TOC1，会继承「右对齐点线制表位 9628」。编号带后缀 tab，
+                // 三级及以上编号比 420 宽，一下就跳到点线位，正文会出现「4.1.1……验收判定」。
+                // 这里按级别补一个左侧制表位，并清掉继承来的点线制表位。
+                let htab = match lvl {
+                    1 | 2 => 420,
+                    3 => 900,
+                    _ => 1180,
+                };
+                let tabs = format!(
+                    "<w:tabs><w:tab w:val=\"left\" w:pos=\"{htab}\"/>\
+<w:tab w:val=\"clear\" w:pos=\"9628\"/></w:tabs>"
+                );
                 out.push_str(&format!(
-                    "<w:p><w:pPr><w:pStyle w:val=\"{}\"/><w:rPr><w:rFonts w:hint=\"eastAsia\"/></w:rPr></w:pPr>\
+                    "<w:p><w:pPr><w:pStyle w:val=\"{}\"/>{tabs}<w:rPr><w:rFonts w:hint=\"eastAsia\"/></w:rPr></w:pPr>\
 <w:bookmarkStart w:id=\"{bookmark_seq}\" w:name=\"{bookmark}\"/>{}\
 <w:bookmarkEnd w:id=\"{bookmark_seq}\"/></w:p>",
                     style_of(lvl),
-                    runs(&blk.text)
+                    runs(&title)
                 ));
             }
             "appendix" => {
@@ -676,13 +901,13 @@ w:hAnsiTheme=\"minorHAnsi\"/><w:noProof/><w:color w:val=\"auto\"/><w:kern w:val=
         } else {
             ""
         };
-        // TOC2 条目的制表位与缩进与母版条目一致（TOC1 已在样式中定义）
-        let tabs = if style == "TOC2" {
-            "<w:tabs><w:tab w:val=\"left\" w:pos=\"1260\"/>\
-<w:tab w:val=\"right\" w:leader=\"dot\" w:pos=\"9628\"/></w:tabs><w:ind w:left=\"480\"/>"
-        } else {
-            ""
-        };
+        // 条目制表位：左制表位定正文起点，右点线制表位对页码；按级别递增缩进
+        let ind = if h.lvl <= 1 { 0 } else { 480 + (h.lvl as i32 - 2) * 360 };
+        let ltab = if h.lvl <= 1 { 420 } else { 960 + (h.lvl as i32 - 2) * 360 };
+        let tabs = format!(
+            "<w:tabs><w:tab w:val=\"left\" w:pos=\"{ltab}\"/>\
+<w:tab w:val=\"right\" w:leader=\"dot\" w:pos=\"9628\"/></w:tabs><w:ind w:left=\"{ind}\"/>"
+        );
         // 编号与标题的 run 格式照母版：rStyle aff，编号字体按级别区分
         let num_font = if style == "TOC2" {
             "<w:rFonts w:ascii=\"MiSans Demibold\" w:hAnsi=\"MiSans Demibold\"/>"
@@ -765,6 +990,19 @@ fn transform_document(xml: &str, model: &DocModel) -> Result<String, String> {
     prefix = prefix.replace(">1.0<", &format!(">{}<", esc(&m.version)));
     prefix = prefix.replace(TPL_DEPARTMENT, &esc(&m.department));
     prefix = prefix.replace(TPL_DATE, &esc(&m.effective_date.replace('-', ".")));
+    // 界面填了的字段必须导出：制定/审核/批准姓名、公司中英文名、修订记录页
+    insert_sign_name(&mut prefix, "制定", &m.author);
+    insert_sign_name(&mut prefix, "审核", &m.reviewer);
+    insert_sign_name(&mut prefix, "批准", &m.approver);
+    insert_company(&mut prefix, model);
+    let rev = revision_xml(model);
+    if !rev.is_empty() {
+        if let Some(toc_pos) = prefix.find("<w:t>目录</w:t>") {
+            if let Some(toc_para) = prefix[..toc_pos].rfind("<w:p ") {
+                prefix.insert_str(toc_para, &rev);
+            }
+        }
+    }
 
     // 分页定版：第一页封面、第二页目录、后续正文。
     // 给「目录」段加分页前（只加分页，不动母版其它设置），
@@ -839,13 +1077,84 @@ w:hAnsi=\"MiSans Demibold\" w:hint=\"eastAsia\"/><w:sz w:val=\"16\"/><w:szCs w:v
     out
 }
 
-fn transform_core(xml: &str, model: &DocModel) -> String {
-    xml.replace(TPL_TITLE, &esc(&model.meta.title))
-        .replace(TPL_DOC_NO, &esc(&model.meta.doc_no))
+fn transform_core(_xml: &str, model: &DocModel) -> String {
+    // 文档属性整份重写：不带母版的 creator/修改人/旧时间
+    let m = &model.meta;
+    let now = now_iso_utc();
+    let creator = if m.author.trim().is_empty() { m.company.trim() } else { m.author.trim() };
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" \
+xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:dcterms=\"http://purl.org/dc/terms/\" \
+xmlns:dcmitype=\"http://purl.org/dc/dcmitype/\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\
+<dc:title>{}</dc:title><dc:subject>{}</dc:subject><dc:creator>{}</dc:creator>\
+<cp:keywords>{}</cp:keywords><dc:description>{} v{}</dc:description>\
+<cp:lastModifiedBy>{}</cp:lastModifiedBy><cp:revision>1</cp:revision>\
+<dcterms:created xsi:type=\"dcterms:W3CDTF\">{now}</dcterms:created>\
+<dcterms:modified xsi:type=\"dcterms:W3CDTF\">{now}</dcterms:modified>\
+<cp:category>{}</cp:category></cp:coreProperties>",
+        esc(&m.title),
+        esc(&m.doc_no),
+        esc(creator),
+        esc(&m.doc_no),
+        esc(&m.doc_type),
+        esc(&m.version),
+        esc(creator),
+        esc(&m.doc_type),
+    )
 }
 
-/// 以母版包为底生成：所有部件原样保留，仅 document/header4/core 三处换内容
+fn transform_app(model: &DocModel) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+<Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/extended-properties\" \
+xmlns:vt=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\">\
+<Application>荃鼎程序文件生成器</Application><DocSecurity>0</DocSecurity>\
+<Company>{}</Company><LinksUpToDate>false</LinksUpToDate><SharedDoc>false</SharedDoc>\
+<HyperlinksChanged>false</HyperlinksChanged><AppVersion>{}</AppVersion></Properties>",
+        esc(&model.meta.company),
+        env!("CARGO_PKG_VERSION"),
+    )
+}
+
+fn transform_settings(xml: &str) -> String {
+    // 缩放恢复 100%；打开时自动更新目录/页码域，目录页码不再全是占位 1
+    let mut out = xml.replace(
+        "<w:zoom w:percent=\"230\"/>",
+        "<w:zoom w:percent=\"100\"/>",
+    );
+    if !out.contains("updateFields") {
+        if let Some(pos) = out.find("<w:hdrShapeDefaults") {
+            out.insert_str(pos, "<w:updateFields w:val=\"true\"/>");
+        } else if let Some(pos) = out.find("</w:settings>") {
+            out.insert_str(pos, "<w:updateFields w:val=\"true\"/>");
+        }
+    }
+    out
+}
+
+/// 删除自闭合元素中含 needle 的那些（清冗余部件时同步清 content-types 与 rels 引用）
+fn remove_elements_containing(xml: &str, tag: &str, needle: &str) -> String {
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    let open = format!("<{tag} ");
+    while let Some(start) = rest.find(&open) {
+        let Some(end_rel) = rest[start..].find("/>") else { break };
+        let elem = &rest[start..start + end_rel + 2];
+        out.push_str(&rest[..start]);
+        if !elem.contains(needle) {
+            out.push_str(elem);
+        }
+        rest = &rest[start + end_rel + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 以母版包为底生成：版式部件原样保留，内容/页眉/页脚/属性/设置换新，
+/// 母版自带的追踪属性与空脚注部件剔除（customXml/glossary 是封面数据绑定依赖，保留）
 pub fn build_docx(model: &DocModel, _style: &StylePreset) -> Result<Vec<u8>, String> {
+    const DROP_PARTS: &[&str] = &["docProps/custom.xml", "word/footnotes.xml", "word/endnotes.xml"];
     let mut archive = zip::ZipArchive::new(Cursor::new(TEMPLATE_DOCX))
         .map_err(|e| format!("母版打开失败：{e}"))?;
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
@@ -854,6 +1163,9 @@ pub fn build_docx(model: &DocModel, _style: &StylePreset) -> Result<Vec<u8>, Str
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
         let name = entry.name().to_string();
+        if DROP_PARTS.contains(&name.as_str()) {
+            continue;
+        }
         let mut data = Vec::new();
         entry.read_to_end(&mut data).map_err(|e| e.to_string())?;
         let data = match name.as_str() {
@@ -887,6 +1199,49 @@ pub fn build_docx(model: &DocModel, _style: &StylePreset) -> Result<Vec<u8>, Str
             }
             "docProps/core.xml" => {
                 transform_core(&String::from_utf8_lossy(&data), model).into_bytes()
+            }
+            "docProps/app.xml" => transform_app(model).into_bytes(),
+            "word/settings.xml" => {
+                transform_settings(&String::from_utf8_lossy(&data)).into_bytes()
+            }
+            "[Content_Types].xml" => {
+                let mut x = String::from_utf8_lossy(&data).to_string();
+                for part in DROP_PARTS {
+                    x = remove_elements_containing(&x, "Override", &format!("PartName=\"/{part}\""));
+                }
+                x.into_bytes()
+            }
+            "_rels/.rels" | "word/_rels/document.xml.rels" => {
+                let mut x = String::from_utf8_lossy(&data).to_string();
+                for target in ["docProps/custom.xml", "footnotes.xml", "endnotes.xml"] {
+                    x = remove_elements_containing(
+                        &x,
+                        "Relationship",
+                        &format!("Target=\"{target}\""),
+                    );
+                }
+                x.into_bytes()
+            }
+            "customXml/item1.xml" => {
+                // 封面属性数据绑定里的公司英文名与界面同步
+                let x = String::from_utf8_lossy(&data).to_string();
+                let en = model.meta.company_en.trim();
+                if en.is_empty() {
+                    data
+                } else if let (Some(a), Some(b)) = (
+                    x.find("<CompanyAddress>"),
+                    x.find("</CompanyAddress>"),
+                ) {
+                    format!(
+                        "{}<CompanyAddress>{}</CompanyAddress>{}",
+                        &x[..a],
+                        esc(en),
+                        &x[b + "</CompanyAddress>".len()..]
+                    )
+                    .into_bytes()
+                } else {
+                    data
+                }
             }
             _ => data,
         };

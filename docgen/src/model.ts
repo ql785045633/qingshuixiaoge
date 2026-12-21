@@ -378,3 +378,126 @@ function evalFormula(expr: string, rows: string[][], seen: Set<string>): number 
   const v = parseExpr();
   return v;
 }
+
+// ---------- 数据校验与迁移：旧版本/损坏数据不白屏，缺字段补默认，坏块剔除 ----------
+const BLOCK_KINDS: BlockKind[] = ['h1', 'h2', 'h3', 'h4', 'p', 'list', 'table', 'note', 'appendix', 'flow', 'sheet'];
+const str = (v: unknown, fallback = ''): string => (typeof v === 'string' ? v : fallback);
+const numOrUndef = (v: unknown): number | undefined =>
+  (typeof v === 'number' && Number.isFinite(v) ? v : undefined);
+
+export function normalizeBlock(raw: unknown): Block | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const kind = BLOCK_KINDS.includes(r.kind as BlockKind) ? (r.kind as BlockKind) : 'p';
+  const rows = Array.isArray(r.rows)
+    ? r.rows.filter(Array.isArray).map((row) => (row as unknown[]).map((c) => str(c)))
+    : undefined;
+  const flow = Array.isArray(r.flow)
+    ? r.flow.filter((n) => n && typeof n === 'object').map((n) => {
+        const f = n as Record<string, unknown>;
+        const shapes: FlowShape[] = ['start', 'process', 'decision', 'document', 'end'];
+        return {
+          id: str(f.id) || uid(),
+          shape: shapes.includes(f.shape as FlowShape) ? (f.shape as FlowShape) : 'process',
+          text: str(f.text),
+          branch: typeof f.branch === 'string' ? f.branch : undefined,
+          branchTarget: typeof f.branchTarget === 'string' ? f.branchTarget : undefined,
+          w: numOrUndef(f.w), h: numOrUndef(f.h),
+          xOff: numOrUndef(f.xOff), yOff: numOrUndef(f.yOff),
+        } as FlowNode;
+      })
+    : undefined;
+  return {
+    id: str(r.id) || uid(),
+    kind,
+    text: str(r.text),
+    caption: typeof r.caption === 'string' ? r.caption : undefined,
+    rows,
+    ordered: typeof r.ordered === 'boolean' ? r.ordered : undefined,
+    listStyle: typeof r.listStyle === 'string' ? r.listStyle : undefined,
+    flow,
+    colWidths: Array.isArray(r.colWidths)
+      ? r.colWidths.map((x) => numOrUndef(x) ?? 0) : undefined,
+    rowHeights: Array.isArray(r.rowHeights)
+      ? r.rowHeights.map((x) => numOrUndef(x) ?? 0) : undefined,
+    tableWidth: numOrUndef(r.tableWidth),
+    sheetName: typeof r.sheetName === 'string' ? r.sheetName : undefined,
+    fontFamily: typeof r.fontFamily === 'string' ? r.fontFamily : undefined,
+    fontSize: numOrUndef(r.fontSize),
+  };
+}
+
+export function normalizeDoc(raw: unknown): DocModel | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  if (!Array.isArray(r.blocks)) return null;
+  const metaRaw = (r.meta && typeof r.meta === 'object')
+    ? r.meta as Record<string, unknown> : {};
+  const dm = defaultMeta();
+  const meta: Meta = {
+    docNo: str(metaRaw.docNo, dm.docNo),
+    title: str(metaRaw.title),
+    docType: str(metaRaw.docType, dm.docType),
+    version: str(metaRaw.version, dm.version),
+    department: str(metaRaw.department, dm.department),
+    effectiveDate: str(metaRaw.effectiveDate, dm.effectiveDate),
+    author: str(metaRaw.author),
+    reviewer: str(metaRaw.reviewer),
+    approver: str(metaRaw.approver),
+    company: str(metaRaw.company, dm.company),
+    companyEn: str(metaRaw.companyEn, dm.companyEn),
+    revisions: Array.isArray(metaRaw.revisions)
+      ? metaRaw.revisions.filter((x) => x && typeof x === 'object').map((x) => {
+          const v = x as Record<string, unknown>;
+          return {
+            version: str(v.version), date: str(v.date),
+            content: str(v.content), author: str(v.author),
+          } as Revision;
+        })
+      : dm.revisions,
+  };
+  const seen = new Set<string>();
+  const blocks = r.blocks
+    .map(normalizeBlock)
+    .filter((x): x is Block => !!x)
+    .map((blk) => {
+      if (seen.has(blk.id)) blk = { ...blk, id: uid() };
+      seen.add(blk.id);
+      return blk;
+    });
+  const settingsRaw = (r.settings && typeof r.settings === 'object')
+    ? r.settings as Record<string, unknown> : null;
+  const ds = defaultSettings();
+  const settings: PageSettings | undefined = settingsRaw ? {
+    marginTop: numOrUndef(settingsRaw.marginTop) ?? ds.marginTop,
+    marginRight: numOrUndef(settingsRaw.marginRight) ?? ds.marginRight,
+    marginBottom: numOrUndef(settingsRaw.marginBottom) ?? ds.marginBottom,
+    marginLeft: numOrUndef(settingsRaw.marginLeft) ?? ds.marginLeft,
+    headerDist: numOrUndef(settingsRaw.headerDist) ?? ds.headerDist,
+    footerDist: numOrUndef(settingsRaw.footerDist) ?? ds.footerDist,
+    headerSize: numOrUndef(settingsRaw.headerSize) ?? ds.headerSize,
+    footerSize: numOrUndef(settingsRaw.footerSize) ?? ds.footerSize,
+  } : undefined;
+  return {
+    meta,
+    styleId: str(r.styleId, 'quanding'),
+    blocks: blocks.length ? blocks : [b('h1', ''), b('p', '')],
+    settings,
+  };
+}
+
+export function normalizeRefs(raw: unknown): RefEntry[] | null {
+  if (!Array.isArray(raw)) return null;
+  return raw
+    .filter((x) => x && typeof x === 'object')
+    .map((x) => {
+      const r = x as Record<string, unknown>;
+      return {
+        id: str(r.id) || uid(),
+        code: str(r.code),
+        name: str(r.name),
+        type: str(r.type, '程序文件'),
+      } as RefEntry;
+    })
+    .filter((r) => r.name.trim());
+}

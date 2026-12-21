@@ -2,8 +2,10 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import {
   Block, BlockKind, DocModel, FlowNode, FlowShape, Meta, PageSettings, RefEntry, STYLE_PRESETS, TEMPLATES,
-  b, colName, computeNumbers, defaultMeta, defaultSettings, evalCell, headingLevel, isHeading, scanCitations, seedRefs, uid,
+  b, colName, computeNumbers, defaultMeta, defaultSettings, evalCell, headingLevel, isHeading,
+  normalizeBlock, normalizeDoc, normalizeRefs, scanCitations, seedRefs, uid,
 } from './model';
+import { RulesPanel, ClausesPanel, LibraryModal, Report } from './panels';
 
 const inTauri = () => '__TAURI_INTERNALS__' in window;
 
@@ -52,12 +54,14 @@ const KIND_LABEL: Record<BlockKind, string> = {
 };
 
 export default function App() {
-  const [doc, setDoc] = useState<DocModel>(() => load('qd-docgen-doc', () => ({
-    meta: { ...defaultMeta(), title: '文件控制程序', docNo: 'QD-QP-01' },
-    styleId: 'quanding',
-    blocks: TEMPLATES[0].make(),
-  })));
-  const [refs, setRefs] = useState<RefEntry[]>(() => load('qd-docgen-refs', seedRefs));
+  const [doc, setDoc] = useState<DocModel>(() =>
+    normalizeDoc(load<unknown>('qd-docgen-doc', () => null)) ?? {
+      meta: { ...defaultMeta(), title: '文件控制程序', docNo: 'QD-QP-01' },
+      styleId: 'quanding',
+      blocks: TEMPLATES[0].make(),
+    });
+  const [refs, setRefs] = useState<RefEntry[]>(() =>
+    normalizeRefs(load<unknown>('qd-docgen-refs', () => null)) ?? seedRefs());
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [zoom, setZoom] = useState(1);
   const [pages, setPages] = useState<{ id: string; rowStart?: number; rowEnd?: number }[][]>([]);
@@ -65,12 +69,16 @@ export default function App() {
   const [picker, setPicker] = useState<{ blockId: string; mode: 'ref' | 'xref' } | null>(null);
   const [pickerQuery, setPickerQuery] = useState('');
   const [showTemplates, setShowTemplates] = useState(false);
-  const [rightTab, setRightTab] = useState<'meta' | 'refs' | 'page'>('meta');
+  const [rightTab, setRightTab] = useState<'meta' | 'refs' | 'page' | 'rules' | 'clauses'>('meta');
+  const [report, setReport] = useState<Report | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [showLib, setShowLib] = useState(false);
   const [refQuery, setRefQuery] = useState('');
   const [newRef, setNewRef] = useState({ code: '', name: '', type: '程序文件' });
   const [backend, setBackend] = useState('');
   const [module, setModule] = useState<'word' | 'flow' | 'excel'>('word');
-  const [flowBlk, setFlowBlk] = useState<Block>(() => load('qd-docgen-flow', () => ({
+  const [flowBlk, setFlowBlk] = useState<Block>(() =>
+    normalizeBlock(load<unknown>('qd-docgen-flow', () => null)) ?? ({
     id: uid(), kind: 'flow' as BlockKind, text: '', caption: '生产工艺流程图',
     flow: [
       { id: uid(), shape: 'start' as FlowShape, text: '开始' },
@@ -79,15 +87,22 @@ export default function App() {
       { id: uid(), shape: 'process' as FlowShape, text: '工序二' },
       { id: uid(), shape: 'end' as FlowShape, text: '结束' },
     ],
-  })));
-  const [sheetBlk, setSheetBlk] = useState<Block>(() => load('qd-docgen-sheet', () => ({
+  }));
+  const [sheetBlk, setSheetBlk] = useState<Block>(() =>
+    normalizeBlock(load<unknown>('qd-docgen-sheet', () => null)) ?? ({
     id: uid(), kind: 'sheet' as BlockKind, text: '', caption: 'Sheet1', sheetName: 'Sheet1',
     rows: [['序号', '项目', '数量', '单价', '金额'], ['1', '', '2', '12.5', '=C2*D2'],
       ['2', '', '3', '4', '=C3*D3'], ['', '合计', '', '', '=SUM(E2:E3)']],
-  })));
+  }));
   const blockEls = useRef(new Map<string, HTMLTextAreaElement | HTMLInputElement>());
   const blockWrapEls = useRef(new Map<string, HTMLDivElement>());
   const pendingFocus = useRef<string | null>(null);
+  const pastRef = useRef<string[]>([]);
+  const futureRef = useRef<string[]>([]);
+  const lastSnapRef = useRef('');
+  const [, setHistTick] = useState(0);
+  const [draftReady, setDraftReady] = useState(() => !inTauri());
+  const [savedAt, setSavedAt] = useState('');
 
   const numbers = useMemo(() => computeNumbers(doc.blocks), [doc.blocks]);
   const headings = doc.blocks.filter((x) => isHeading(x.kind));
@@ -106,10 +121,124 @@ export default function App() {
     return map;
   }, [pages]);
 
-  useEffect(() => { localStorage.setItem('qd-docgen-doc', JSON.stringify(doc)); }, [doc]);
-  useEffect(() => { localStorage.setItem('qd-docgen-refs', JSON.stringify(refs)); }, [refs]);
-  useEffect(() => { localStorage.setItem('qd-docgen-flow', JSON.stringify(flowBlk)); }, [flowBlk]);
-  useEffect(() => { localStorage.setItem('qd-docgen-sheet', JSON.stringify(sheetBlk)); }, [sheetBlk]);
+  useEffect(() => {
+    try {
+      localStorage.setItem('qd-docgen-doc', JSON.stringify(doc));
+      localStorage.setItem('qd-docgen-refs', JSON.stringify(refs));
+      localStorage.setItem('qd-docgen-flow', JSON.stringify(flowBlk));
+      localStorage.setItem('qd-docgen-sheet', JSON.stringify(sheetBlk));
+    } catch { /* 缓存写满不影响文件草稿 */ }
+  }, [doc, refs, flowBlk, sheetBlk]);
+
+  // 撤销/重做：文档快照栈（输入合并 700ms 记一步，最多 50 步）
+  useEffect(() => {
+    const t = window.setTimeout(() => {
+      const cur = JSON.stringify({ doc, refs });
+      if (!lastSnapRef.current) { lastSnapRef.current = cur; return; }
+      if (cur !== lastSnapRef.current) {
+        pastRef.current.push(lastSnapRef.current);
+        if (pastRef.current.length > 50) pastRef.current.shift();
+        futureRef.current = [];
+        lastSnapRef.current = cur;
+        setHistTick((x) => x + 1);
+      }
+    }, 700);
+    return () => window.clearTimeout(t);
+  }, [doc, refs]);
+
+  const applySnapshot = (snap: string) => {
+    try {
+      const parsed = JSON.parse(snap) as { doc: unknown; refs: unknown };
+      const nd = normalizeDoc(parsed.doc);
+      if (nd) setDoc(nd);
+      const nr = normalizeRefs(parsed.refs);
+      if (nr) setRefs(nr);
+      lastSnapRef.current = snap;
+      setReport(null);
+      setHistTick((x) => x + 1);
+    } catch { /* 快照损坏忽略 */ }
+  };
+  const undo = () => {
+    const prev = pastRef.current.pop();
+    if (!prev) { say('没有可撤销的步骤'); return; }
+    futureRef.current.push(JSON.stringify({ doc, refs }));
+    applySnapshot(prev);
+    say('已撤销');
+  };
+  const redo = () => {
+    const next = futureRef.current.pop();
+    if (!next) { say('没有可重做的步骤'); return; }
+    pastRef.current.push(JSON.stringify({ doc, refs }));
+    applySnapshot(next);
+    say('已重做');
+  };
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      const t = e.target as HTMLElement | null;
+      const editable = !!t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA'
+        || t.tagName === 'SELECT' || t.isContentEditable);
+      if (editable) return; // 输入框内用原生文字撤销
+      const k = e.key.toLowerCase();
+      if (k === 'z' && !e.shiftKey) { e.preventDefault(); undo(); }
+      else if ((k === 'z' && e.shiftKey) || k === 'y') { e.preventDefault(); redo(); }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
+
+  // 自动保存落文件草稿（文档库 .autosave/draft.json），随文件夹搬移；localStorage 只作缓存
+  useEffect(() => {
+    if (!inTauri()) return;
+    invoke<string | null>('draft_load').then((raw) => {
+      if (raw) {
+        try {
+          const parsed = JSON.parse(raw) as {
+            savedAt?: number; doc: unknown; refs: unknown; flowBlk: unknown; sheetBlk: unknown;
+          };
+          const nd = normalizeDoc(parsed.doc);
+          if (nd) {
+            setDoc(nd);
+            const nr = normalizeRefs(parsed.refs);
+            if (nr) setRefs(nr);
+            const nf = normalizeBlock(parsed.flowBlk);
+            if (nf) setFlowBlk(nf);
+            const ns = normalizeBlock(parsed.sheetBlk);
+            if (ns) setSheetBlk(ns);
+            pastRef.current = [];
+            futureRef.current = [];
+            lastSnapRef.current = '';
+            if (parsed.savedAt) {
+              setSavedAt(new Date(parsed.savedAt).toLocaleTimeString('zh-CN', { hour12: false }));
+            }
+          }
+        } catch { /* 草稿损坏则用本机缓存 */ }
+      }
+    }).catch(() => undefined).finally(() => setDraftReady(true));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  useEffect(() => {
+    if (!draftReady || !inTauri()) return;
+    const t = window.setTimeout(() => {
+      const now = Date.now();
+      invoke('draft_save', {
+        content: JSON.stringify({ savedAt: now, doc, refs, flowBlk, sheetBlk }),
+      }).then(() => setSavedAt(
+        new Date(now).toLocaleTimeString('zh-CN', { hour12: false }),
+      )).catch(() => undefined);
+    }, 1000);
+    return () => window.clearTimeout(t);
+  }, [doc, refs, flowBlk, sheetBlk, draftReady]);
+
+  /** 破坏性操作前把当前文档快照进文档库 .backup */
+  const backupSnapshot = async (label: string) => {
+    if (!inTauri()) return;
+    try {
+      await invoke('backup_snapshot', {
+        content: JSON.stringify({ doc, refs }, null, 2), label,
+      });
+    } catch { /* 备份失败不阻断操作 */ }
+  };
   useEffect(() => {
     if (inTauri()) invoke<string>('backend_info').then(setBackend).catch(() => setBackend(''));
   }, []);
@@ -244,6 +373,7 @@ export default function App() {
 
   /** 同步「相关文件」章：正文引用了哪些文件，自动列全 */
   const syncRelated = () => {
+    void backupSnapshot('sync-related');
     const names = citations.filter((n) => n !== doc.meta.title);
     if (!names.length) { say('正文里还没有《…》引用，先在正文里引用文件再同步'); return; }
     const lines = names.map((n) => {
@@ -277,7 +407,8 @@ export default function App() {
 
   const newFromTemplate = (tplId: string) => {
     const tpl = TEMPLATES.find((t) => t.id === tplId)!;
-    if (!window.confirm(`新建「${tpl.name}」？当前内容会保留在自动保存里被覆盖，建议先保存项目。`)) return;
+    if (!window.confirm(`新建「${tpl.name}」？当前文档会先自动备份到文档库 .backup，也可撤销恢复。`)) return;
+    void backupSnapshot('new-template');
     setDoc({
       meta: { ...defaultMeta(), docType: tpl.docType, docNo: tpl.docNoHint, title: '' },
       styleId: doc.styleId,
@@ -288,8 +419,27 @@ export default function App() {
     say(`已生成${tpl.name}骨架，在右侧填文件编号和名称`);
   };
 
+  const validateMeta = (): boolean => {
+    const m = doc.meta;
+    const missing = [
+      !m.title.trim() && '文件名称', !m.docNo.trim() && '文件编号',
+      !m.version.trim() && '版本', !m.department.trim() && '归口部门',
+      !m.effectiveDate.trim() && '生效日期',
+    ].filter(Boolean) as string[];
+    if (missing.length) {
+      say(`导出前请先填写：${missing.join('、')}（右侧文件信息）`);
+      setRightTab('meta');
+      return false;
+    }
+    if (/\s/.test(m.docNo)) { say('文件编号不能带空格'); setRightTab('meta'); return false; }
+    if (!/^\d{4}[-.]\d{1,2}[-.]\d{1,2}$/.test(m.effectiveDate.trim())) {
+      say('生效日期格式应为 YYYY-MM-DD'); setRightTab('meta'); return false;
+    }
+    return true;
+  };
+
   const exportDocx = async () => {
-    if (!doc.meta.title.trim()) { say('先填文件名称（右侧文件信息），封面和页眉都取它'); setRightTab('meta'); return; }
+    if (!validateMeta()) return;
     if (!inTauri()) { say('生成 DOCX 需要在桌面版里运行（Rust 后端生成）；当前是浏览器预览，只能看纸面效果'); return; }
     try {
       const path = await invoke<string | null>('export_docx', { model: doc, style });
@@ -316,18 +466,26 @@ export default function App() {
     try {
       const raw = await invoke<string | null>('open_project');
       if (!raw) return;
-      const parsed = JSON.parse(raw) as { doc: DocModel; refs?: RefEntry[] };
-      setDoc(parsed.doc);
-      if (parsed.refs?.length) setRefs(parsed.refs);
-      say('项目已打开');
+      const parsed = JSON.parse(raw) as { doc: unknown; refs?: unknown };
+      const nd = normalizeDoc(parsed.doc);
+      if (!nd) { say('打开失败：不是有效的生成器项目文件'); return; }
+      await backupSnapshot('open-project');
+      setDoc(nd);
+      const nr = normalizeRefs(parsed.refs);
+      if (nr) setRefs(nr);
+      setReport(null);
+      say('项目已打开（打开前的文档已备份，可撤销恢复）');
     } catch (e) { say(`打开失败：${e}`); }
   };
   const importDocx = async () => {
     if (!inTauri()) { say('导入 DOCX 请用桌面版（Rust 解析）'); return; }
     try {
-      const imported = await invoke<DocModel | null>('import_docx');
+      const importedRaw = await invoke<unknown>('import_docx');
+      const imported = normalizeDoc(importedRaw);
       if (!imported) return;
+      await backupSnapshot('import-docx');
       setDoc({ ...imported, styleId: doc.styleId });
+      setReport(null);
       say(`已导入《${imported.meta.title}》，共 ${imported.blocks.length} 个块，检查标题层级后即可重新生成`);
     } catch (e) { say(`导入失败：${e}`); }
   };
@@ -348,8 +506,77 @@ export default function App() {
       say(`已导入 Excel「${blk.sheetName || blk.caption}」，可在纸面上调整后导出`);
     } catch (e) { say(`导入失败：${e}`); }
   };
-  const onBlockKey = (e: React.KeyboardEvent, blk: Block) => {
-    if (e.ctrlKey && ['1', '2', '3', '4'].includes(e.key)) {
+
+  // ---------- 规则体检与一键修复 ----------
+  const runCheck = async () => {
+    if (!inTauri()) { say('规则体检要在桌面版里运行（Rust 规则引擎）'); return; }
+    setChecking(true);
+    try {
+      const r = await invoke<Report>('check_rules', { model: doc });
+      setReport(r);
+      setRightTab('rules');
+      say(`体检完成：必改 ${r.errors} · 建议 ${r.warns} · 提示 ${r.infos} · 得分 ${r.score}`);
+    } catch (e) { say(`体检失败：${e}`); } finally { setChecking(false); }
+  };
+  const applyFix = async (fix?: string) => {
+    if (!inTauri()) { say('一键修复要在桌面版里运行'); return; }
+    await backupSnapshot('autofix');
+    setChecking(true);
+    try {
+      const res = await invoke<[DocModel, number]>('autofix_doc', { model: doc, fixes: fix ? [fix] : ['all'] });
+      const next = res[0]; const n = res[1];
+      setDoc(next);
+      const r = await invoke<Report>('check_rules', { model: next });
+      setReport(r);
+      setRightTab('rules');
+      say(n ? `已修复 ${n} 处，剩余必改 ${r.errors} 条` : '没有可自动修复的条目');
+    } catch (e) { say(`修复失败：${e}`); } finally { setChecking(false); }
+  };
+  const locateIssue = (blockId: string) => {
+    setSelectedId(blockId);
+    const el = blockWrapEls.current.get(blockId);
+    if (el) el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  };
+  const insertClause = (text: string) => {
+    const target = selectedId && doc.blocks.some((x) => x.id === selectedId) ? selectedId : null;
+    if (target) insertText(target, text);
+    else { setBlocks([...doc.blocks, b('p', text)]); say('已把要点追加到文末，再拖到合适的位置'); }
+  };
+
+  // ---------- 导出 PDF（Word COM）与本地文档库 ----------
+  const exportPdf = async () => {
+    if (!validateMeta()) return;
+    if (!inTauri()) { say('导出 PDF 要在桌面版里运行'); return; }
+    try {
+      setChecking(true);
+      const path = await invoke<string | null>('export_pdf', { model: doc, style });
+      if (path) say(`PDF 已导出：${path}`);
+    } catch (e) { say(`${e}`); } finally { setChecking(false); }
+  };
+  const saveToLibrary = async () => {
+    if (!inTauri()) { say('文档库只在桌面版可用'); return; }
+    const payload = JSON.stringify({ doc, refs }, null, 2);
+    const name = `${doc.meta.docNo} ${doc.meta.title}`.trim() || '未命名文件';
+    try {
+      await invoke<string>('library_save', { content: payload, fileName: name });
+      say('已存入本地文档库');
+    } catch (e) { say(`入库失败：${e}`); }
+  };
+  const openFromLibrary = async (raw: string) => {
+    try {
+      const parsed = JSON.parse(raw) as { doc: unknown; refs?: unknown };
+      const nd = normalizeDoc(parsed.doc);
+      if (!nd) { say('这个文件不是生成器项目'); return; }
+      await backupSnapshot('open-library');
+      setDoc({ ...nd, styleId: doc.styleId });
+      const nr = normalizeRefs(parsed.refs);
+      if (nr) setRefs(nr);
+      setReport(null);
+      say(`已打开《${nd.meta.title || '未命名'}》（打开前已备份），建议先跑一次规则体检`);
+    } catch (e) { say(`打开失败：${e}`); }
+  };
+
+  const onBlockKey = (e: React.KeyboardEvent, blk: Block) => {    if (e.ctrlKey && ['1', '2', '3', '4'].includes(e.key)) {
       e.preventDefault(); setKind(blk.id, `h${e.key}` as BlockKind); return;
     }
     if (e.ctrlKey && e.key === '0') { e.preventDefault(); setKind(blk.id, 'p'); return; }
@@ -402,12 +629,17 @@ export default function App() {
           <button onClick={importXlsx}>导入 Excel</button>
           <button onClick={openProject}>打开项目</button>
           <button onClick={saveProject}>保存项目</button>
+          <button onClick={() => setShowLib(true)}>文档库</button>
+          <button onClick={undo} disabled={!pastRef.current.length} title="撤销（Ctrl+Z，输入框外）">撤销</button>
+          <button onClick={redo} disabled={!futureRef.current.length} title="重做（Ctrl+Y，输入框外）">重做</button>
+          <button onClick={runCheck}>规则体检</button>
           <span className="zoom-ctl">
             <button onClick={() => setZoom((z) => Math.max(0.6, +(z - 0.1).toFixed(2)))}>－</button>
             <span>{Math.round(zoom * 100)}%</span>
             <button onClick={() => setZoom((z) => Math.min(1.4, +(z + 0.1).toFixed(2)))}>＋</button>
           </span>
           <button className="primary" onClick={exportDocx}>生成 DOCX</button>
+          <button onClick={exportPdf}>导出 PDF</button>
         </div>
       </header>
 
@@ -479,17 +711,51 @@ export default function App() {
                     onChange={(e) => setMeta({ effectiveDate: e.target.value })} /></td></tr>
                 </tbody></table>
                 <div className="cover-sign">
-                  <div>制　定：<input value={doc.meta.author} placeholder=""
+                  <div>制　定：<input value={doc.meta.author} placeholder="姓名"
                     onChange={(e) => setMeta({ author: e.target.value })} /></div>
-                  <div>审　核：<input value={doc.meta.reviewer}
+                  <div>审　核：<input value={doc.meta.reviewer} placeholder="姓名"
                     onChange={(e) => setMeta({ reviewer: e.target.value })} /></div>
-                  <div>批　准：<input value={doc.meta.approver}
+                  <div>批　准：<input value={doc.meta.approver} placeholder="姓名"
                     onChange={(e) => setMeta({ approver: e.target.value })} /></div>
                 </div>
                 <div className="cover-footer">{doc.meta.company}<br />{doc.meta.companyEn}</div>
               </div>
 
-              {/* 第二页起：目录（自动生成，页码为正文页码） */}
+              {/* 修订记录页（所见即所得，与导出一致；删光所有行则不生成此页） */}
+              {doc.meta.revisions.length > 0 && (
+                <div className="paper rev-paper" style={paperStyle}>
+                  <div className="toc-title">修订记录</div>
+                  <table className="rev-table"><thead><tr>
+                    <th style={{ width: '14%' }}>版本</th><th style={{ width: '20%' }}>日期</th>
+                    <th style={{ width: '46%' }}>修订内容</th><th style={{ width: '20%' }}>修订人</th>
+                  </tr></thead><tbody>
+                    {doc.meta.revisions.map((r, i) => (
+                      <tr key={i}>
+                        {(['version', 'date', 'content', 'author'] as const).map((k) => (
+                          <td key={k}><input value={r[k]} placeholder={k === 'date' ? 'YYYY-MM-DD' : ''}
+                            onChange={(e) => {
+                              const next = doc.meta.revisions.map((x, j) =>
+                                j === i ? { ...x, [k]: e.target.value } : x);
+                              setMeta({ revisions: next });
+                            }} /></td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody></table>
+                  <div className="rev-tools">
+                    <button onClick={() => setMeta({
+                      revisions: [...doc.meta.revisions,
+                        { version: doc.meta.version, date: doc.meta.effectiveDate, content: '', author: doc.meta.author }],
+                    })}>＋一行</button>
+                    <button onClick={() => setMeta({
+                      revisions: doc.meta.revisions.slice(0, -1),
+                    })}>－最后一行</button>
+                    <span>删光所有行，导出时不生成修订记录页</span>
+                  </div>
+                </div>
+              )}
+
+              {/* 目录（自动生成，页码为正文页码） */}
               {chunk(headings, 40).map((group, gi) => (
                 <div className="paper toc-paper" key={`toc${gi}`} style={paperStyle}>
                   {gi === 0 && <div className="toc-title">目录</div>}
@@ -614,9 +880,17 @@ export default function App() {
               <button className={rightTab === 'refs' ? 'on' : ''} onClick={() => setRightTab('refs')}>
                 引用文件库（{refs.length}）
               </button>
+              <button className={rightTab === 'rules' ? 'on' : ''} onClick={() => { setRightTab('rules'); if (!report) runCheck(); }}>
+                规则体检{report ? `（${report.errors + report.warns}）` : ''}
+              </button>
+              <button className={rightTab === 'clauses' ? 'on' : ''} onClick={() => setRightTab('clauses')}>条款库</button>
               <button className={rightTab === 'page' ? 'on' : ''} onClick={() => setRightTab('page')}>页面</button>
             </div>
-            {rightTab === 'page' ? (
+            {rightTab === 'rules' ? (
+              <RulesPanel report={report} busy={checking} onCheck={runCheck} onFix={applyFix} onLocate={locateIssue} />
+            ) : rightTab === 'clauses' ? (
+              <ClausesPanel onInsert={insertClause} />
+            ) : rightTab === 'page' ? (
               <div className="meta-form">
                 <p className="meta-note">页边距、页眉页脚距离与大小，屏幕纸面和导出 Word 同步生效。母版默认：边距 2cm、页眉页脚距边 1.5cm。</p>
                 {([
@@ -634,7 +908,7 @@ export default function App() {
               </div>
             ) : rightTab === 'meta' ? (
               <div className="meta-form">
-                <p className="meta-note">只填一次：封面、页眉、页脚、导出文件名和文档属性全部自动同步，不会再出现页眉标题与封面对不上的情况。</p>
+                <p className="meta-note">所见即所得：封面纸面上改的、这里填的，导出 Word 全部一致——名称、编号、版本、部门、日期、制定/审核/批准姓名、公司中英文名、修订记录页都会进导出文件，页眉页脚与文档属性自动同步。</p>
                 {([
                   ['docNo', '文件编号'], ['title', '文件名称'], ['docType', '文件类型'],
                   ['version', '版本'], ['department', '归口/制定部门'], ['effectiveDate', '生效日期'],
@@ -646,7 +920,7 @@ export default function App() {
                       onChange={(e) => setMeta({ [key]: e.target.value } as Partial<Meta>)} />
                   </label>
                 ))}
-                <p className="meta-note">封面签名图、公司名、页眉页脚按母版原样保留；这里只改文件名称、编号、版本、部门和生效日期的内容。</p>
+                <p className="meta-note">封面签名图与页眉页脚版式按母版保留；姓名以印刷体显示在签名图后。修订记录在封面后一页直接编辑。</p>
               </div>
             ) : (
               <div className="refs">
@@ -704,6 +978,7 @@ export default function App() {
               setModule('word'); say('流程图已插入 Word 文档');
             }}>插入到 Word 文档</button>
             <button className="primary" onClick={async () => {
+              if (!validateMeta()) { setModule('word'); return; }
               if (!inTauri()) { say('导出请用桌面版'); return; }
               try {
                 const model = { ...doc, blocks: [b('h1', flowBlk.caption || '流程图'), flowBlk] };
@@ -768,9 +1043,17 @@ export default function App() {
           </div>
         </div>
       )}
+      {showLib && (
+        <LibraryModal
+          docTitle={doc.meta.title}
+          onClose={() => setShowLib(false)}
+          onSaveCurrent={saveToLibrary}
+          onOpenContent={openFromLibrary}
+        />
+      )}
       {toast && <div className="toast">{toast}</div>}
       <footer className="statusbar">
-        {doc.meta.docNo}《{doc.meta.title || '未命名'}》v{doc.meta.version} · {headings.length} 个标题 · {doc.blocks.length} 个块 · 内容自动保存在本机
+        {doc.meta.docNo}《{doc.meta.title || '未命名'}》v{doc.meta.version} · {headings.length} 个标题 · {doc.blocks.length} 个块 · {savedAt ? `草稿已自动保存到文件 ${savedAt}` : '内容自动保存在本机'} · 可撤销 {pastRef.current.length} 步
       </footer>
     </div>
   );
