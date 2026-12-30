@@ -1,0 +1,24 @@
+name: build-erp-gpui
+on:
+  workflow_dispatch:
+  push:
+    branches: [erp-gpui]
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release
+        run: cargo build --release
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/qd-erp-gpui.exe dist/QD_ERP_GPUI.exe
+          Copy-Item README.md dist/
+          Compress-Archive -Path dist/* -DestinationPath QD_ERP_GPUI_v0.1.0.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: QD_ERP_GPUI_v0.1.0
+          path: QD_ERP_GPUI_v0.1.0.zip
