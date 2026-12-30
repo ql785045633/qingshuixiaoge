@@ -1,45 +1,35 @@
-# 荃鼎 CAD 预览原型（Tauri 2 + React + Rust）
+# 荃鼎制造库存 ERP — Rust + GPUI 原生版 v0.1.0（原型验证）
 
-免费开源方案验证 STP 三维与 DWG/DXF 图纸在 Windows 桌面软件中的预览效果。
+现行生产版仍是 Go 网页模式（v2.2.5）。本版只验证 GPUI 路线能否在 Windows 打开并读现有数据，
+**不写回生产数据，不要用它做生产录入。**
 
-## 技术构成
+## 已实现
+- 登录界面：读同目录 `qd_erp.db` 的 people 表，校验与 Go 版一致的密码哈希
+  （`salt_hex:sha256(salt||password)_hex`）；没人设密码时直接进入（与 Go 版一致）。
+- 主框架左侧导航 12 个模块；仪表台显示各集合条数；物料列表读 items 表
+  （编码/名称/单位/物料组/类别/规格），搜索即时过滤，`uniform_list` 虚拟滚动（6137 条只渲染可见行）。
+- 其余模块为占位页，明确标注未实现。
+- 数据只读（rusqlite bundled，`SQLITE_OPEN_READ_ONLY`），不改 `qd_erp.db` 结构。
+- 中文字体：嵌入鸿蒙黑体 `harmony.ttf`（约 8.5 MB，编译进 exe），启动时 `add_fonts` 加载，
+  字体族 HarmonyOS Sans SC；加载失败回退系统字体。
 
-- 桌面壳：Tauri 2，Rust 后端（`src-tauri/`）负责原生文件对话框、拖放路径读取
-  （`read_file_bytes` 以原始字节返回，避免大文件 JSON 膨胀）、DXF 保存。
-- 前端：React + TypeScript（`src/`），渲染引擎为命令式模块 `src/viewer.ts`。
-- STP/IGES 解析：OpenCascade 的 WASM 版 occt-import-js（LGPL-2.1），在 Web Worker
-  中解析，three.js（MIT）渲染；支持零件显隐、边线/线框、自动旋转、两点测距。
-- DWG 解析：LibreDWG 的 WASM 版 @mlightcad/libredwg-web（GPL-3.0）在本机把 DWG
-  转为 DXF，dxf-viewer（MPL-2.0，WebGL）渲染；支持图层开关、深/浅背景、
-  保存转换后的 DXF。中文图纸文字用打包的思源黑体子集（GB2312，OFL）渲染。
-- 全部离线本机解析，文件不上传。
+## 构建
+GPUI 0.3（2026-12-09 上 crates.io，Zed 出品，Windows 走 DirectX 11）+ gpui_platform 0.3。
+Windows 构建需 MSVC 工具链与 Windows SDK（D3D11 shader 用 fxc 编译），
+Linux 本机 mingw 交叉编译不可行，因此走 GitHub Actions `windows-latest`：
 
-## 已知短板（开源方案固有）
+1. 把本目录推到 GitHub 仓库（需用户批准后再 push）。
+2. Actions 里手动运行 `build-windows` 工作流（`.github/workflows/build.yml`）。
+3. 下载 artifact `QD_ERP_GPUI_v0.1.0.zip`，解压后把 `QD_ERP_GPUI.exe`
+   放到 Go 版 exe 同目录（与 `qd_erp.db` 同目录）双击运行。
 
-- DWG 只显示模型空间，图纸空间/布局/图框暂不显示；线型图案画成实线；
-  标注以线性为主。还原度不如 ODA/HOOPS 等商业 SDK。
-- STP 只剖分网格预览，不保留 B-Rep/PMI 语义；超大装配体受 WebView 内存限制。
-- LibreDWG 为 GPL-3.0：公司内部使用无碍；对外分发闭源版需评估授权，
-  或把 DWG 转换层换成 MIT 的 ACadSharp / 商业 SDK。
+本地开发：`cargo run`（Linux 需 Wayland/X11 与 Vulkan/wgpu 环境；
+可用环境变量 `QD_ERP_DB=/path/qd_erp.db` 指定数据库）。
 
-## 开发与构建
-
-```bash
-npm install
-npm run dev          # 浏览器调试前端（http://localhost:1420）
-npm run build        # 构建前端到 dist/
-npm run tauri dev    # Tauri 桌面调试（需 Rust 工具链）
-npm run tauri build  # 打包 Windows NSIS 安装包
-```
-
-Windows 安装包也可由 GitHub Actions 在线编译：
-推送到 GitHub 后手动运行 `Build Windows` workflow，
-在 Artifacts 下载 `quanding-cad-preview-windows`。
-
-## 目录
-
-- `src/` React 界面与渲染引擎、STP/DXF Worker
-- `src-tauri/` Rust 后端与 Tauri 配置
-- `public/wasm/` occt-import-js 与 LibreDWG 的 WASM
-- `public/samples/` 示例 STP / DWG / DXF
-- `public/fonts/` 中文子集字体
+## 已验证 / 未验证
+- 已验证：Linux `cargo check` 通过；`cargo check --target x86_64-pc-windows-gnu` 通过（Windows 代码路径类型检查）。
+- 本机 mingw 交叉编译 exe 失败：`gpui_renderer_d3d11` 构建脚本需 Windows SDK 的 fxc 编译 D3D11 shader，
+  Linux 无 fxc，因此 exe 必须走 GitHub Actions windows-latest（MSVC）编译，工作流已写好、未 push。
+- 未验证：Windows 真机能否打开（此前 egui 版双击没反应、根因未证实，GPUI 版必须真机试）；
+  中文输入法（IME）未接，登录姓名/搜索暂只能键盘输入英文数字与粘贴，中文搜索待接 gpui-component 输入框；
+  未签名，SmartScreen 可能拦截，需「更多信息 → 仍要运行」。
