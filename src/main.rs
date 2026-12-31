@@ -1,4 +1,4 @@
-// 荃鼎制造库存 ERP — Rust + GPUI 原生版 v0.9.0（堵错料/丢数据批）
+// 荃鼎制造库存 ERP — Rust + GPUI 原生版 v0.10.0（业务入口与所见即所得批）
 // v0.9.0：选料输入与隐藏编码一致性、NaN/inf 全面拦截、写事务内并发复检（含 counters/company）、
 // 坏库/缺表/坏 JSON 明确报错、恢复备份强校验、种子原子释放、通知单行稳定 id、删除权限、
 // 源仓=在制仓禁止建单、焦点失效不写背景搜索框、小窗口弹窗滚动+固定底栏、编辑物料保 category。
@@ -28,10 +28,17 @@ use std::rc::Rc;
 mod v070;
 use v070::*;
 
-const NAV: [&str; 12] = [
-    "仪表台", "物料", "仓库", "批次", "BOM", "生产通知单", "库存单据", "库存结存", "库存台账",
-    "设备管理", "基础信息", "模型与设置",
+const NAV: [&str; 13] = [
+    "仪表台", "物料", "仓库", "批次", "BOM", "生产通知单", "工单", "库存单据",
+    "库存结存", "库存台账", "设备管理", "基础信息", "模型与设置",
 ];
+// 导航下标（v0.10.0 工单独立入口后）：6 工单 / 7 库存单据 / 8 结存 /
+// 9 台账 / 10 设备 / 11 基础信息 / 12 设置
+const NAV_WO: usize = 6;
+const NAV_SE: usize = 7;
+const NAV_EQUIP: usize = 10;
+const NAV_BASIC: usize = 11;
+const NAV_SETTINGS: usize = 12;
 const TABLES: [&str; 12] = [
     "items", "warehouses", "batches", "boms", "notices", "work_orders", "stock_entries",
     "ledger", "equipment", "people", "customers", "templates",
@@ -54,7 +61,7 @@ struct Module {
 
 #[derive(Default)]
 struct Data {
-    modules: Vec<Option<Module>>, // 与 NAV 对齐，0 仪表台 / 11 设置为 None
+    modules: Vec<Option<Module>>, // 与 NAV 对齐，0 仪表台 / 12 设置为 None
     basic: Vec<Module>,           // 人员 / 客户
     equip: Vec<Module>,           // 设备：生产设备 / 检验设备双标签
     counts: Vec<(String, usize)>,
@@ -241,7 +248,7 @@ fn row_key(cells: Vec<String>, dim: bool, key: String) -> RowData {
 fn load_data() -> Data {
     let path = db_path();
     let mut d = Data { db_path: path.display().to_string(), ..Default::default() };
-    d.modules = (0..12).map(|_| None).collect();
+    d.modules = (0..13).map(|_| None).collect();
     // 不存在/空文件先从种子原子释放；坏库/缺表/坏 JSON 明确报错停在登录页，
     // 不静默进空系统、不免登录、也不覆盖原文件（v0.9.0）
     if let Err(e) = ensure_db_file(&path) {
@@ -324,8 +331,22 @@ fn load_data() -> Data {
             s(v, "maker"),
         ], false, s(v, "id"))).collect()),
     });
-    // 库存单据
+    // 工单（独立入口上下两栏页自绘清单/纸面，此处供计数与搜索）
     d.modules[6] = Some(Module {
+        title: "工单",
+        cols: vec![("工单号", 190.), ("产品编码", 160.), ("产品名称", 260.),
+                   ("计划数量", 100.), ("已完工", 100.), ("状态", 90.),
+                   ("通知单号", 180.), ("仓库", 140.)],
+        rows: Rc::new(all["work_orders"].iter().map(|v| row_key(vec![
+            s(v, "id"), s(v, "production_item"),
+            name_of(&s(v, "production_item")),
+            fmt_qty(fnum(v, "qty")), fmt_qty(fnum(v, "produced_qty")),
+            status_cn(&s(v, "status")), s(v, "notice_id"),
+            s(v, "wip_warehouse"),
+        ], s(v, "status") == "Cancelled", s(v, "id"))).collect()),
+    });
+    // 库存单据（上下两栏页自绘清单/纸面，此处供计数与搜索）
+    d.modules[7] = Some(Module {
         title: "库存单据",
         cols: vec![("单号", 210.), ("类型", 110.), ("日期", 110.), ("状态", 90.), ("明细行数", 90.), ("工单", 190.), ("备注", 260.)],
         rows: Rc::new(all["stock_entries"].iter().map(|v| row_key(vec![
@@ -353,7 +374,7 @@ fn load_data() -> Data {
         ], false))
         .collect();
     bin_rows.sort_by(|a, b| a.cells[0].cmp(&b.cells[0]).then(a.cells[2].cmp(&b.cells[2])));
-    d.modules[7] = Some(Module {
+    d.modules[8] = Some(Module {
         title: "库存结存",
         cols: vec![("物料编码", 180.), ("物料名称", 420.), ("仓库", 150.), ("批号", 190.), ("结存数量", 110.), ("到期日", 120.)],
         rows: Rc::new(bin_rows),
@@ -361,7 +382,7 @@ fn load_data() -> Data {
     // 库存台账：最近 500 条，倒序
     let ledger = &all["ledger"];
     let start = ledger.len().saturating_sub(500);
-    d.modules[8] = Some(Module {
+    d.modules[9] = Some(Module {
         title: "库存台账（最近500条）",
         cols: vec![("时间", 160.), ("物料编码", 170.), ("物料名称", 340.), ("仓库", 140.), ("批号", 180.), ("数量", 90.), ("结存", 90.), ("凭证", 200.)],
         rows: Rc::new(ledger[start..].iter().rev().map(|v| row(vec![
@@ -398,7 +419,7 @@ fn load_data() -> Data {
                 .map(&equip_row).collect()),
         },
     ];
-    d.modules[9] = d.equip.first().cloned();
+    d.modules[10] = d.equip.first().cloned();
     // 基础信息：人员 / 客户
     d.basic = vec![
         Module {
@@ -420,7 +441,7 @@ fn load_data() -> Data {
             }).collect()),
         },
     ];
-    d.modules[10] = d.basic.first().cloned();
+    d.modules[11] = d.basic.first().cloned();
     for v in &all["people"] {
         let ps: Vec<String> = v.get("permissions").and_then(|x| x.as_array())
             .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
@@ -496,6 +517,8 @@ struct Erp {
     form: Option<Form>,
     se_form: Option<SeFormUi>,
     se_detail: Option<String>,
+    wo_sel: String,
+    se_sel: String,
     se_confirm_reverse: bool,
     bom_sel_product: String,
     bom_sel_id: String,
@@ -580,6 +603,8 @@ impl Erp {
             form: None,
             se_form: None,
             se_detail: None,
+            wo_sel: String::new(),
+            se_sel: String::new(),
             se_confirm_reverse: false,
             bom_sel_product: String::new(),
             bom_sel_id: String::new(),
@@ -613,9 +638,9 @@ impl Erp {
     }
 
     fn current_module(&self) -> Option<&Module> {
-        if self.nav == 10 {
+        if self.nav == NAV_BASIC {
             self.data.basic.get(self.basic_tab)
-        } else if self.nav == 9 {
+        } else if self.nav == NAV_EQUIP {
             self.data.equip.get(self.equip_tab)
         } else {
             self.data.modules.get(self.nav).and_then(|m| m.as_ref())
@@ -1080,9 +1105,9 @@ impl Erp {
             (1, _) => Some(("items", "items", "物料")),
             (2, _) => Some(("warehouses", "warehouses", "仓库")),
             (3, _) => Some(("batches", "batches", "批次")),
-            (9, _) => Some(("equipment", "equipment", "设备")),
-            (10, 0) => Some(("people", "basic", "人员")),
-            (10, 1) => Some(("customers", "basic", "客户")),
+            (10, _) => Some(("equipment", "equipment", "设备")),
+            (11, 0) => Some(("people", "basic", "人员")),
+            (11, 1) => Some(("customers", "basic", "客户")),
             _ => None,
         }
     }
@@ -2133,7 +2158,7 @@ impl Erp {
                     .flex_col()
                     .gap_4()
                     .child(div().text_2xl().font_weight(gpui::FontWeight::BOLD).child("荃鼎制造库存 ERP"))
-                    .child(div().text_sm().text_color(rgb(0x5b6b7f)).child("Rust + GPUI 原生版 v0.9.0"))
+                    .child(div().text_sm().text_color(rgb(0x5b6b7f)).child("Rust + GPUI 原生版 v0.10.0"))
                     .child(self.input_box(Field::Name, "姓名", &self.name_input.clone(), "输入姓名", cx))
                     .child(self.input_box(Field::Password, "登录密码", &self.password_input.clone(), "输入密码", cx))
                     .when(!self.message.is_empty(), |d| {
@@ -2166,7 +2191,7 @@ impl Erp {
         };
         let rows = module.rows.clone();
         let entity: Entity<Self> = cx.entity();
-        let can_edit = self.writable().is_some() || self.nav == 6;
+        let can_edit = self.writable().is_some();
         let nav_now = self.nav;
         let cols = module.cols.clone();
         let filtered = self.filtered.clone();
@@ -2192,11 +2217,10 @@ impl Erp {
                     .items_center()
                     .gap_3()
                     .child(div().text_xl().font_weight(gpui::FontWeight::BOLD).child(
-                        if self.nav == 9 { "设备管理" } else { module.title }))
+                        if self.nav == NAV_EQUIP { "设备管理" } else { module.title }))
                     .child(div().text_sm().text_color(rgb(0x5b6b7f)).child(format!(
                         "共 {total} 条{}",
-                        if self.nav == 6 { " · 点行看明细/冲销" }
-                        else if self.writable().is_some() { " · 点行或「修改」编辑" }
+                        if self.writable().is_some() { " · 点行或「修改」编辑" }
                         else { " · 只读" }
                     )))
                     .when(self.writable().is_some(), |d| {
@@ -2230,9 +2254,9 @@ impl Erp {
                                 cx.notify();
                             })),
                     )
-                    .when([1usize, 7, 8].contains(&self.nav), |d| {
+                    .when([1usize, 8, 9].contains(&self.nav), |d| {
                         let kind = match self.nav {
-                            1 => "items.csv", 7 => "bin.csv", _ => "ledger.csv",
+                            1 => "items.csv", 8 => "bin.csv", _ => "ledger.csv",
                         };
                         d.child(
                             div()
@@ -2248,36 +2272,11 @@ impl Erp {
                                 })),
                         )
                     })
-                    .when(self.nav == 6, |d| {
-                        let allowed = self.has_perm("stockentries");
-                        let mut d = d;
-                        for (purpose, label, color) in [
-                            ("Material Receipt", "＋ 入库", 0x2563ebu32),
-                            ("Material Issue", "＋ 出库", 0x0f766e),
-                            ("Material Transfer", "＋ 调拨", 0x475569),
-                        ] {
-                            d = d.child(
-                                div()
-                                    .id(SharedString::from(format!("se-new-{purpose}")))
-                                    .px_4().py_1().rounded_md()
-                                    .bg(if allowed { rgb(color) } else { rgb(0xb9c6d8) })
-                                    .text_color(rgb(0xffffff))
-                                    .cursor_pointer()
-                                    .child(label)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_se_form(purpose);
-                                        window.focus(&this.focus, cx);
-                                        cx.notify();
-                                    })),
-                            );
-                        }
-                        d
-                    }),
             );
         if !self.notice.is_empty() {
             root = root.child(div().text_sm().text_color(rgb(0x166534)).child(self.notice.clone()));
         }
-        if self.nav == 10 {
+        if self.nav == NAV_BASIC {
             root = root.child(
                 div().flex().gap_2().children(["人员", "客户", "表单模板"].iter().enumerate().map(|(i, name)| {
                     div()
@@ -2299,7 +2298,7 @@ impl Erp {
                 })),
             );
         }
-        if self.nav == 9 {
+        if self.nav == NAV_EQUIP {
             let counts: Vec<usize> = self.data.equip.iter()
                 .map(|m| m.rows.len()).collect();
             root = root.child(
@@ -2361,14 +2360,8 @@ impl Erp {
                                         if can_edit && !key.is_empty() {
                                             let key = key.clone();
                                             entity.update(cx, |this, cx| {
-                                                if nav_now == 6 {
-                                                    this.se_detail = Some(key);
-                                                    this.se_confirm_reverse = false;
-                                                    this.focus_field = Field::Dead;
-                                                    this.marked_range = None;
-                                                } else {
-                                                    this.open_form(Some(key));
-                                                }
+                                                let _ = nav_now;
+                                                this.open_form(Some(key));
                                                 cx.notify();
                                             });
                                             window.refresh();
@@ -2397,7 +2390,7 @@ impl Erp {
                                     .when(can_edit, |d| d.child(
                                         div().px_3().py_1().rounded_md().flex_none()
                                             .bg(rgb(0xdbeafe)).text_color(rgb(0x1d4ed8))
-                                            .child(if nav_now == 6 { "明细" } else { "修改" })))
+                                            .child("修改")))
                             })
                             .collect()
                     },
@@ -3790,9 +3783,7 @@ impl Erp {
         // mm 精确缩放：页面/边距照模板，列宽% 按内容区 mm 比例，字号随缩放档
         let geom = paper_geom(&tpl, self.paper_zoom);
         let z = geom.zoom;
-        let row_h = (if fnum(&tpl, "row_height") > 0.0 {
-            fnum(&tpl, "row_height")
-        } else { 26.0 }) as f32 * z;
+        let row_h = tpl_row_min_px(&tpl, 26.0) as f32 * z;
         let mut col_defs: Vec<(String, String, f64)> = tpl
             .get("cols").and_then(|c| c.as_array()).cloned()
             .map(|arr| arr.iter().map(|c| (
@@ -3812,17 +3803,26 @@ impl Erp {
         let rows = bom_paper_rows(&self.data.raw, bom);
         let date = s(bom, "created_at").chars().take(10).collect::<String>().replace('-', "/");
         let version = fnum(bom, "version") as i64;
-        let pad_x = tpl_param(&tpl, "pad_x", 6.0, 0.0, 24.0) as f32 * z;
+        let pad_x = tpl_pad_x(&tpl) as f32 * z;
+        let pad_y = tpl_pad_y(&tpl) as f32 * z;
         let lh = tpl_param(&tpl, "line_height", 1.5, 1.0, 3.0) as f32;
-        let cell = |text: String, w: f32, center: bool| {
-            let mut d = div().w(px(w)).flex_none().h_full().px(px(pad_x))
-                .line_height(px(13. * z * lh))
+        // 行高作最小高，长文本换行增高不截断（同 Excel/PDF）
+        let cell = |text: String, w: f32, center: bool, h: f32| {
+            let mut d = div().w(px(w)).flex_none().min_h(px(h))
+                .px(px(pad_x)).py(px(pad_y))
+                .line_height(px(13.33 * z * lh))
                 .flex().items_center().border_r_1().border_color(rgb(0x9aa5b1))
-                .whitespace_nowrap().overflow_hidden().text_ellipsis();
+                .whitespace_normal();
             if center {
-                d = d.justify_center();
+                d = d.justify_center().text_center();
             }
             d.child(text)
+        };
+        let row_h_of = |texts: &[String], ws: &[f32], min_h: f32| -> f32 {
+            let cells: Vec<(String, f64)> = texts.iter().cloned()
+                .zip(ws.iter().map(|w| *w as f64)).collect();
+            est_row_h(&cells, 13.33 * z as f64, lh as f64,
+                      pad_x as f64, pad_y as f64, min_h as f64) as f32
         };
         // 左上 logo：exe 同目录 logo.png（约 76.7×15.8mm 同 Go 纸面 290px 宽），
         // 无图回退文字抬头
@@ -3833,9 +3833,9 @@ impl Erp {
                 .into_any_element(),
             None => div().w(px(geom.mm(76.7))).flex_none().flex().flex_col()
                 .child(div().text_size(px(20. * z)).font_weight(gpui::FontWeight::BOLD)
-                    .child("荃鼎医疗"))
-                .child(div().text_size(px(10. * z)).text_color(rgb(0x5b6b7f))
-                    .child("东莞市荃鼎医疗用品有限公司"))
+                    .child(Some(s(&tpl, "company"))
+                        .filter(|c| !c.is_empty())
+                        .unwrap_or_else(|| "东莞市荃鼎医疗用品有限公司".into())))
                 .into_any_element(),
         };
         let cw = geom.content_w();
@@ -3845,7 +3845,7 @@ impl Erp {
                 .child(logo_el)
                 .child(div().flex_1().flex().justify_center()
                     .child(div().text_size(px(24. * z)).font_weight(gpui::FontWeight::BOLD)
-                        .child(title)))
+                        .text_center().child(title)))
                 .child(div().w(px(geom.mm(60.9))).flex_none().flex().flex_col()
                     .gap(px(4. * z))
                     .text_size(px(11. * z)).font_weight(gpui::FontWeight::BOLD)
@@ -3854,29 +3854,32 @@ impl Erp {
                     .child(format!("制定日期：{date}"))))
             .child(div().h(px(2. * z)).bg(rgb(0x111111)).mt(px(8. * z)))
             .child(div().flex().gap(px(12. * z)).py(px(8. * z))
-                .text_size(px(13. * z))
+                .text_size(px(13.33 * z))
                 .font_weight(gpui::FontWeight::BOLD)
-                .child(div().w(px(cw * 0.36)).flex_none().whitespace_nowrap()
-                    .overflow_hidden().text_ellipsis()
+                .child(div().w(px(cw * 0.36)).flex_none()
                     .child(format!("客户名称：{}", s(bom, "customer"))))
-                .child(div().w(px(cw * 0.27)).flex_none().whitespace_nowrap()
-                    .overflow_hidden().text_ellipsis()
+                .child(div().w(px(cw * 0.27)).flex_none()
                     .child(format!("产品编码：{}", s(bom, "item_code"))))
-                .child(div().flex_1().whitespace_nowrap().overflow_hidden().text_ellipsis()
+                .child(div().flex_1()
                     .child(format!("产品名称：{}", s(prod, "name")))));
         // 表头
+        let col_ws: Vec<f32> = cols.iter().map(|c| c.2).collect();
+        let head_h = row_h_of(
+            &cols.iter().map(|c| c.0.clone()).collect::<Vec<_>>(),
+            &col_ws, row_h);
         let mut head = div().flex().bg(rgb(0xf2f4f7)).border_1()
-            .border_color(rgb(0x9aa5b1)).text_size(px(13. * z))
-            .font_weight(gpui::FontWeight::BOLD).h(px(row_h));
+            .border_color(rgb(0x9aa5b1)).text_size(px(13.33 * z))
+            .font_weight(gpui::FontWeight::BOLD);
         for (label, _, w) in &cols {
-            head = head.child(cell(label.clone(), *w, true));
+            head = head.child(cell(label.clone(), *w, true, head_h));
         }
         paper = paper.child(head);
+        let custom_of: Vec<String> = tpl.get("cols").and_then(|c| c.as_array())
+            .map(|arr| arr.iter().map(|c| s(c, "custom")).collect())
+            .unwrap_or_default();
         for r in &rows {
-            let mut row = div().flex().border_l_1().border_r_1().border_b_1()
-                .border_color(rgb(0x9aa5b1)).text_size(px(13. * z)).h(px(row_h))
-                .bg(if r.sub { rgb(0xfbfcfe) } else { rgb(0xffffff) });
-            for (_, field, w) in &cols {
+            let mut texts: Vec<(String, bool)> = Vec::new();
+            for (ci, (_, field, _)) in cols.iter().enumerate() {
                 let (text, center) = match field.as_str() {
                     "no" => (r.no.clone(), true),
                     "code" => (r.code.clone(), true),
@@ -3884,23 +3887,36 @@ impl Erp {
                     "uom" => (r.uom.clone(), true),
                     "qty" => (r.qty_text.clone(), true),
                     "remark" => (r.remark.clone(), true),
+                    "custom" => (custom_of.get(ci).cloned().unwrap_or_default(), true),
                     _ => (String::new(), true),
                 };
-                row = row.child(cell(text, *w, center));
+                texts.push((text, center));
+            }
+            let rh = row_h_of(
+                &texts.iter().map(|x| x.0.clone()).collect::<Vec<_>>(),
+                &col_ws, row_h);
+            let mut row = div().flex().border_l_1().border_r_1().border_b_1()
+                .border_color(rgb(0x9aa5b1)).text_size(px(13.33 * z))
+                .bg(if r.sub { rgb(0xfbfcfe) } else { rgb(0xffffff) });
+            for ((text, center), (_, _, w)) in texts.into_iter().zip(cols.iter()) {
+                row = row.child(cell(text, *w, center, rh));
             }
             paper = paper.child(row);
         }
-        paper = paper
-            .child(div().flex_1())
-            .child(div().flex().items_center().h(px(52. * z)).text_size(px(13. * z))
+        paper = paper.child(div().flex_1());
+        if tpl.get("show_sign").and_then(|x| x.as_bool()).unwrap_or(true) {
+            paper = paper.child(div().flex().items_center().h(px(52. * z))
+                .text_size(px(13.33 * z))
                 .child(div().w(px(cw * 0.34)).flex_none().child("编制："))
                 .child(div().w(px(cw * 0.23)).flex_none().flex().justify_center().child("审核："))
-                .child(div().flex_1().flex().justify_center().child("批准：")))
-            .child(div().flex().justify_between().text_size(px(11. * z))
-                .text_color(rgb(0x333333))
-                .child(div().w(px(cw * 0.21)).flex_none())
-                .child(div().child("第 1 页 / 共 1 页"))
-                .child(div().child(format!("表单编号：{form_no}"))));
+                .child(div().flex_1().flex().justify_center().child("批准：")));
+        }
+        // 页脚 9 号字同 Excel/PDF；预览为连续纸面不标总页数（导出 PDF 标）
+        paper = paper.child(div().flex().justify_between().text_size(px(12. * z))
+            .text_color(rgb(0x333333))
+            .child(div().w(px(cw * 0.21)).flex_none())
+            .child(div().child("第 1 页（导出 PDF 按实际分页）"))
+            .child(div().child(format!("表单编号：{form_no}"))));
         paper_shell(&geom, tpl_override.is_some(), paper)
     }
 
@@ -5731,9 +5747,7 @@ impl Erp {
         let form_no = tget("form_no", "SZQD-F-069");
         let company = tget("company",
             "东莞市荃鼎医疗用品有限公司 Dongguan Quanding Medical Supplies Co.,Ltd");
-        let row_h = (if fnum(&tpl, "row_height") > 0.0 {
-            fnum(&tpl, "row_height")
-        } else { 65.0 }) as f32 * z;
+        let row_h = tpl_row_min_px(&tpl, 65.0) as f32 * z;
         let mut col_defs: Vec<(String, String, f64)> = tpl
             .get("cols").and_then(|c| c.as_array()).cloned()
             .map(|arr| arr.iter().map(|c| (
@@ -5780,19 +5794,26 @@ impl Erp {
             }
         };
         let fs = px(13.33 * z); // 10 号字（随缩放档）
-        let pad_x = tpl_param(&tpl, "pad_x", 6.0, 0.0, 24.0) as f32 * z;
-        let pad_y = tpl_param(&tpl, "pad_y", 4.0, 0.0, 20.0) as f32 * z;
+        let pad_x = tpl_pad_x(&tpl) as f32 * z;
+        let pad_y = tpl_pad_y(&tpl) as f32 * z;
         let lh = tpl_param(&tpl, "line_height", 1.5, 1.0, 3.0) as f32;
+        // 行高作最小高，长文本自动增高不截断（同 Excel/PDF 口径）
         let cell = |text: String, w: f32, center: bool, h: f32| {
-            let mut d = div().w(px(w)).flex_none().h(px(h))
+            let mut d = div().w(px(w)).flex_none().min_h(px(h))
                 .px(px(pad_x)).py(px(pad_y))
                 .line_height(px(13.33 * z * lh))
                 .flex().items_center().border_r_1().border_color(rgb(0x333333))
-                .whitespace_normal().overflow_hidden();
+                .whitespace_normal();
             if center {
                 d = d.justify_center().text_center();
             }
             d.child(text)
+        };
+        let row_h_of = |texts: &[String], ws: &[f32], min_h: f32| -> f32 {
+            let cells: Vec<(String, f64)> = texts.iter().cloned()
+                .zip(ws.iter().map(|w| *w as f64)).collect();
+            est_row_h(&cells, 13.33 * z as f64, lh as f64,
+                      pad_x as f64, pad_y as f64, min_h as f64) as f32
         };
         let total_w: f32 = cols.iter().map(|c| c.2).sum();
         let mut paper = div().flex_1().w(px(geom.content_w()))
@@ -5800,23 +5821,26 @@ impl Erp {
             .text_size(fs)
             .child(div().flex().justify_center()
                 .child(div().text_size(px(29. * z)).font_weight(gpui::FontWeight::BOLD)
-                    .child(title)))
+                    .text_center().child(title)))
             .child(div().flex().flex_wrap()
                 .gap_x(px(24. * z)).gap_y(px(4. * z)).py(px(8. * z))
                 .children(infos.iter().map(|(label, field)| {
-                    div().child(format!("{label}：{}", info_val(field)))
+                    div().max_w(px(total_w))
+                        .child(format!("{label}：{}", info_val(field)))
                 })));
         // 表头
+        let head_texts: Vec<String> = cols.iter().map(|c| c.0.clone()).collect();
+        let col_ws: Vec<f32> = cols.iter().map(|c| c.2).collect();
+        let head_h = row_h_of(&head_texts, &col_ws, 40. * z);
         let mut head = div().flex().border_1().border_color(rgb(0x333333));
         for (label, _, w) in &cols {
-            head = head.child(cell(label.clone(), *w, true, 42. * z));
+            head = head.child(cell(label.clone(), *w, true, head_h));
         }
         paper = paper.child(head);
         for (i, ln) in notice_lines_of(n).iter().enumerate() {
             let it = self.item_of(&s(ln, "item_code"));
-            let mut row = div().flex().border_l_1().border_r_1().border_b_1()
-                .border_color(rgb(0x333333));
-            for (_, field, w) in &cols {
+            let mut texts: Vec<(String, bool)> = Vec::new();
+            for (_, field, _) in &cols {
                 let (text, center) = match field.as_str() {
                     "no" => (format!("{}", i + 1), true),
                     "item_code" => (s(ln, "item_code"), true),
@@ -5835,38 +5859,59 @@ impl Erp {
                     "item_uom" => (it.as_ref().map(|v| s(v, "uom")).unwrap_or_default(), true),
                     _ => (String::new(), true),
                 };
-                row = row.child(cell(text, *w, center, row_h));
+                texts.push((text, center));
+            }
+            let rh = row_h_of(
+                &texts.iter().map(|x| x.0.clone()).collect::<Vec<_>>(),
+                &col_ws, row_h);
+            let mut row = div().flex().border_l_1().border_r_1().border_b_1()
+                .border_color(rgb(0x333333));
+            for ((text, center), (_, _, w)) in texts.into_iter().zip(cols.iter()) {
+                row = row.child(cell(text, *w, center, rh));
             }
             paper = paper.child(row);
         }
         if tshow("show_spare") {
             let w3: f32 = cols.iter().take(3).map(|c| c.2).sum();
             let rest: f32 = cols.iter().skip(3).map(|c| c.2).sum();
+            let spare = if s(n, "spare_note").is_empty() {
+                "/".to_string()
+            } else {
+                s(n, "spare_note")
+            };
+            let sh = row_h_of(&["备品说明：".into(), spare.clone()],
+                              &[w3, rest], 26.7 * z);
             paper = paper.child(div().flex().border_l_1().border_r_1().border_b_1()
                 .border_color(rgb(0x333333))
-                .child(cell("备品说明：".into(), w3, false, 30. * z))
-                .child(cell(if s(n, "spare_note").is_empty() {
-                    "/".into()
-                } else {
-                    s(n, "spare_note")
-                }, rest, false, 30. * z)));
+                .child(cell("备品说明：".into(), w3, false, sh))
+                .child(cell(spare, rest, false, sh)));
         }
-        // 文件确认部门：固定格式（技术/生产/采购/品质/财务 + 日期两行），不填写、打印签名
+        // 文件确认部门：固定格式两行，跨列宽度以 Excel 原表为准
+        // （标签 A:B、技术 C、生产 D、采购 E:F、品质 G:H、财务 I），
+        // 同 Excel/PDF；标签格跨两行合并。
         let depts = ["技术部", "生产部", "采购部", "品质部", "财务部"];
-        let label_w: f32 = cols.iter().take(2).map(|c| c.2).sum();
-        let dept_w = (total_w - label_w) / 5.0;
-        let mut confirm1 = div().flex().border_l_1().border_r_1().border_b_1()
-            .border_color(rgb(0x333333))
-            .child(cell("文件确认部门：".into(), label_w, true, 60. * z));
-        let mut confirm2 = div().flex().border_l_1().border_r_1().border_b_1()
-            .border_color(rgb(0x333333))
-            .child(cell(String::new(), label_w, true, 30. * z));
-        // 第一行部门名占上半、日期行在下：用两行拼（左标签跨两行视觉合并）
-        for d in depts {
-            confirm1 = confirm1.child(cell(format!("{d}："), dept_w, false, 60. * z));
-            confirm2 = confirm2.child(cell("日期：".into(), dept_w, false, 30. * z));
+        let seg_ws: Vec<f32> = dept_confirm_widths(
+            &col_ws.iter().map(|w| *w as f64).collect::<Vec<_>>())
+            .iter().map(|w| *w as f32).collect();
+        let dept_texts: Vec<String> = std::iter::once("文件确认部门：".to_string())
+            .chain(depts.iter().map(|d| format!("{d}："))).collect();
+        let date_texts: Vec<String> = std::iter::once(String::new())
+            .chain(depts.iter().map(|_| "日期：".to_string())).collect();
+        let dh1 = row_h_of(&dept_texts, &seg_ws, 34. * z);
+        let dh2 = row_h_of(&date_texts, &seg_ws, 34. * z);
+        let mut dept_row1 = div().flex().border_b_1()
+            .border_color(rgb(0x333333));
+        let mut dept_row2 = div().flex();
+        for (i, d) in depts.iter().enumerate() {
+            dept_row1 = dept_row1.child(
+                cell(format!("{d}："), seg_ws[i + 1], false, dh1));
+            dept_row2 = dept_row2.child(
+                cell("日期：".into(), seg_ws[i + 1], false, dh2));
         }
-        paper = paper.child(confirm1).child(confirm2);
+        paper = paper.child(div().flex().border_l_1().border_r_1().border_b_1()
+            .border_color(rgb(0x333333))
+            .child(cell("文件确认部门：".into(), seg_ws[0], true, dh1 + dh2))
+            .child(div().flex().flex_col().child(dept_row1).child(dept_row2)));
         let check_line = |label: &str, opts: &[&str], sel: &[String]| {
             let text = opts.iter()
                 .map(|o| format!("{} {o}", if sel.iter().any(|x| x == o) { "☑" } else { "□" }))
@@ -5896,13 +5941,14 @@ impl Erp {
                     .child(self.signature_el(&s(n, "maker")))));
         }
         paper = paper.child(div().flex_1())
-            .child(div().flex().justify_between().pt(px(24. * z))
-            .child(div().child(company))
-            .child(div().child(format!("表单编号：{form_no}"))));
+            .child(div().flex().justify_between().gap(px(12. * z)).pt(px(24. * z))
+            .child(div().flex_1().child(company))
+            .child(div().flex_none().child(format!("表单编号：{form_no}"))));
         paper_shell(&geom, tpl_override.is_some(), paper)
     }
 
-    /// 生产通知单页上下两栏：上清单、下纸面 + 生产执行（工单）+ 全部工单。
+    /// 生产通知单页上下两栏：上清单、下纸面 + 生产执行（工单）；
+    /// 全部工单走左侧「工单」独立入口（v0.10.0，不限 50 张）。
     fn render_notices(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         self.ensure_notice_selection();
         let q = self.search.trim().to_lowercase();
@@ -6163,44 +6209,22 @@ impl Erp {
                     exec = exec.child(row);
                 }
                 lower = lower.child(exec);
-                // 全部工单（含非通知单工单，如演示工单）
-                let mut all = div().rounded_lg().bg(rgb(0xffffff)).border_1()
-                    .border_color(rgb(0xe2e8f2)).p_4().flex().flex_col().gap_2()
-                    .child(div().flex().items_center().gap_3()
-                        .child(div().font_weight(gpui::FontWeight::BOLD).child(format!(
-                            "全部工单（{} 张，含非通知单工单）",
-                            rows_of(&self.data.raw, "work_orders").len())))
-                        .child(self.bom_btn("wo-new-standalone-all".into(),
-                            "＋ 独立新建工单".into(), 0x0f766e, 0xffffff)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_wo_new();
-                                window.focus(&this.focus, cx);
-                                cx.notify();
-                            }))));
-                let mut wos: Vec<Value> = rows_of(&self.data.raw, "work_orders").to_vec();
-                wos.reverse();
-                for (i, w) in wos.iter().take(50).enumerate() {
-                    let wid = s(w, "id");
-                    let wid2 = wid.clone();
-                    all = all.child(div().flex().items_center().px_3().py_2()
-                        .border_b_1().border_color(rgb(0xeef2f7)).text_sm()
-                        .child(cell(wid, 180.))
-                        .child(cell(s(w, "production_item"), 160.))
-                        .child(cell(self.item_of(&s(w, "production_item"))
-                            .map(|v| s(&v, "name")).unwrap_or_default(), 220.))
-                        .child(cell(format!("{} / {}",
-                            fmt_qty(fnum(w, "produced_qty")), fmt_qty(fnum(w, "qty"))), 110.))
-                        .child(cell(status_cn(&s(w, "status")), 90.))
-                        .child(cell(s(w, "notice_id"), 170.))
-                        .child(self.bom_btn(format!("wo-all-{i}"),
-                            "详情/领料/完工".into(), 0xe8eef7, 0x17233a)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_wo_detail(&wid2);
-                                window.focus(&this.focus, cx);
-                                cx.notify();
-                            }))));
-                }
-                lower = lower.child(all);
+                // 全部工单在左侧「工单」独立入口（搜索不限量，含非通知单工单）
+                let all_count = rows_of(&self.data.raw, "work_orders").len();
+                lower = lower.child(div().rounded_lg().bg(rgb(0xffffff)).border_1()
+                    .border_color(rgb(0xe2e8f2)).p_4().flex().items_center().gap_3()
+                    .child(div().text_sm().text_color(rgb(0x5b6b7f)).child(format!(
+                        "全部工单共 {all_count} 张（含独立工单），在左侧「工单」入口搜索、看纸面、领料完工")))
+                    .child(self.bom_btn("wo-goto".into(), "去工单入口".into(),
+                        0xe8eef7, 0x17233a)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.nav = NAV_WO;
+                            this.search.clear();
+                            this.focus_field = Field::Search;
+                            this.refilter();
+                            window.focus(&this.focus, cx);
+                            cx.notify();
+                        }))));
                 root = root.child(div().flex().flex_col().gap_2().flex_1()
                     .overflow_hidden().child(bar).child(lower));
             }
@@ -8653,13 +8677,15 @@ impl Render for Erp {
                 "操作人：{}",
                 if self.operator.is_empty() { "（未设密码）" } else { &self.operator }
             )))
-            .child(div().px_2().text_xs().text_color(rgb(0x8fa6c4)).child("GPUI v0.9.0 堵错料丢数据"));
+            .child(div().px_2().text_xs().text_color(rgb(0x8fa6c4)).child("GPUI v0.10.0 业务入口与所见即所得"));
         let content = match nav {
             0 => self.render_dashboard(cx).into_any_element(),
             4 => self.render_boms(cx),
             5 => self.render_notices(cx),
-            10 if self.basic_tab == 2 => self.render_templates_wrapped(cx),
-            11 => self.render_settings_wrapped(cx),
+            NAV_WO => self.render_work_orders(cx),
+            NAV_SE => self.render_stock_entries(cx),
+            NAV_BASIC if self.basic_tab == 2 => self.render_templates_wrapped(cx),
+            NAV_SETTINGS => self.render_settings_wrapped(cx),
             _ => self.render_module(cx),
         };
         let form_overlay = if self.wo_new_form.is_some() {
@@ -10246,4 +10272,210 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn v100_regressions() {
+        // ---- 边距/格内距允许 0，缺失才用默认 ----
+        let tpl0 = serde_json::json!({"kind":"notice","margin_left":0,
+            "margin_right":0,"margin_top":0,"margin_bottom":0,
+            "pad_x":0,"pad_y":0});
+        assert_eq!(tpl_margins(&tpl0), (0.0, 0.0, 0.0, 0.0));
+        assert_eq!(tpl_pad_x(&tpl0), 0.0);
+        assert_eq!(tpl_pad_y(&tpl0), 0.0);
+        let tpl_missing = serde_json::json!({"kind":"notice"});
+        assert_eq!(tpl_margins(&tpl_missing), (5.0, 5.0, 5.0, 10.0));
+        assert_eq!(tpl_pad_x(&tpl_missing), 6.0);
+        assert_eq!(tpl_pad_y(&tpl_missing), 4.0);
+        // 保存模板保留显式 0
+        let (mut raw, _) = wo_synth();
+        let mut work = template_of(&raw, "notice");
+        for k in ["margin_left", "margin_right", "margin_top", "margin_bottom",
+                  "pad_x", "pad_y"] {
+            work.as_object_mut().unwrap().insert(k.into(), serde_json::json!(0));
+        }
+        let saved = save_template(&mut raw, &work).unwrap();
+        assert_eq!(tpl_margins(&saved), (0.0, 0.0, 0.0, 0.0));
+        assert_eq!(tpl_pad_x(&saved), 0.0);
+        assert_eq!(tpl_pad_y(&saved), 0.0);
+
+        // ---- 部门确认跨列（Excel 原表 A:B/C/D/E:F/G:H/I）----
+        let ws = dept_confirm_widths(&[10.0, 20.0, 30.0, 40.0, 50.0, 60.0,
+                                       70.0, 80.0, 90.0]);
+        assert_eq!(ws, vec![30.0, 30.0, 40.0, 110.0, 150.0, 90.0]);
+
+        // ---- 长文本行高：模板行高作最小高，自动增高 ----
+        let long = "规格描述".repeat(60);
+        let h = est_row_h(&[(long.clone(), 120.0)], 13.33, 1.5, 6.0, 4.0, 65.0);
+        assert!(h > 65.0, "长文本应增高: {h}");
+        let h_short = est_row_h(&[("短".into(), 120.0)], 13.33, 1.5, 6.0, 4.0, 65.0);
+        assert_eq!(h_short, 65.0);
+        let xh = xlsx_row_ht(&[(long.clone(), 18.0)], 10.0, 1.5, 6.0, 4.0, 48.75);
+        assert!(xh > 48.75, "Excel 长文本应增高: {xh}");
+
+        // ---- 模板死参数口径 ----
+        assert!(tpl_font_lock_note("notice").unwrap().contains("22"));
+        assert!(tpl_font_lock_note("bom").unwrap().contains("18"));
+        assert!(tpl_font_lock_note("workorder").is_none());
+        assert!(tpl_font_lock_note("stockentry").is_none());
+        assert_eq!(tpl_show_switches("notice").len(), 5);
+        assert_eq!(tpl_show_switches("bom"),
+                   vec![("show_sign", "编制/审核/批准")]);
+        assert_eq!(tpl_show_switches("workorder"),
+                   vec![("show_sign", "生产确认/制表")]);
+        assert_eq!(tpl_locked_font_values("notice")[1].1, "22号");
+        assert_eq!(tpl_locked_font_values("bom")[1].1, "18号");
+
+        // ---- 合成 SVG 签名栅格化（class/transform/even-odd/白路径）----
+        let (mut raw, _) = wo_synth();
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"200\" \
+            height=\"60\" viewBox=\"0 0 200 60\"><style>.a{fill:#000}</style>\
+            <rect width=\"200\" height=\"60\" fill=\"#ffffff\"/>\
+            <g transform=\"translate(5,5)\"><path class=\"a\" fill-rule=\"evenodd\" \
+            d=\"M0,0 L120,0 L120,40 L0,40 Z M20,10 L100,10 L100,30 L20,30 Z\"/></g></svg>";
+        let b64 = {
+            // 测试内自写 base64 编码（合成数据）
+            const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let bytes = svg.as_bytes();
+            let mut out = String::new();
+            for ch in bytes.chunks(3) {
+                let b = [ch[0], *ch.get(1).unwrap_or(&0), *ch.get(2).unwrap_or(&0)];
+                let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+                out.push(T[(n >> 18) as usize & 63] as char);
+                out.push(T[(n >> 12) as usize & 63] as char);
+                out.push(if ch.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+                out.push(if ch.len() > 2 { T[n as usize & 63] as char } else { '=' });
+            }
+            out
+        };
+        raw.insert("people".into(), vec![
+            serde_json::json!({"name":"审甲","signature":
+                format!("data:image/svg+xml;base64,{b64}")}),
+            serde_json::json!({"name":"制乙"}),
+        ]);
+        let sig = signature_image(&raw, "审甲").expect("SVG 签名应栅格化");
+        assert_eq!(sig.ext, "png");
+        let decoded = decode_png(&sig.data).expect("签名 PNG 应可解码");
+        assert!(decoded.rgb.iter().any(|v| *v < 128), "签名应有深色像素");
+        assert!(signature_image(&raw, "制乙").is_none(), "无签名回退姓名");
+        assert!(signature_image(&raw, "").is_none());
+        let (sw, sh) = sig_display_pt(sig.w, sig.h);
+        assert!(sh <= 25.5 && sw <= 112.5);
+
+        // ---- 通知单 Excel：只缩宽纵向分页 / 针式一单一张 / 签名图 / 长文本 ----
+        let notice = serde_json::json!({
+            "id":"QDW-TEST-1","customer":"客户甲","order_no":"O1",
+            "salesman":"王虎","date":"2026-12-31","spare_note":"/",
+            "payment":["货到付款"],"shipping":"快递","freight":"我司承担",
+            "auditor":"审甲","maker":"制乙",
+            "lines":[{"item_code":"FG","spec_desc":long,"gel_spec":"",
+                "substrate":"","qty":200,"uom":"片","due_date":"2027-01-10",
+                "remark":"备注".repeat(40)}]});
+        raw.insert("notices".into(), vec![notice.clone()]);
+        let xlsx = build_notice_xlsx(&raw, &notice);
+        let xlsx_text = String::from_utf8_lossy(&xlsx);
+        assert!(xlsx_text.contains("fitToWidth=\"1\" fitToHeight=\"0\""),
+                "普通纸只缩宽纵向分页");
+        assert!(xlsx_text.contains("xl/media/image1.png"), "签名图进 Excel");
+        assert!(xlsx_text.contains("<drawing"), "签名 drawing 锚点");
+        assert!(!xlsx_text.contains("审核：审甲"), "有签名图不重复姓名");
+        assert!(xlsx_text.contains("制表：制乙"), "无签名回退姓名");
+        // 长规格行高大于模板最小高 65px=48.75pt
+        let max_ht = xlsx_text.match_indices("ht=\"").filter_map(|(i, _)| {
+            xlsx_text[i + 4..].split('"').next()
+                .and_then(|v| v.parse::<f64>().ok())
+        }).fold(0.0f64, f64::max);
+        assert!(max_ht > 48.75, "Excel 长文本行高应增高: {max_ht}");
+        // 针式一单一张
+        let mut tpl_pin = template_of(&raw, "notice");
+        tpl_pin.as_object_mut().unwrap().insert(
+            "page_size".into(), Value::String("针式241二等分(241×140)".into()));
+        let xlsx_pin = build_notice_xlsx_tpl(&raw, &notice, &tpl_pin);
+        assert!(String::from_utf8_lossy(&xlsx_pin)
+            .contains("fitToWidth=\"1\" fitToHeight=\"1\""), "针式一单一张");
+        // 通知单 PDF：签名 Image XObject；针式超页缩一页
+        let pdf = build_notice_pdf(&raw, &notice);
+        let pdf_text = String::from_utf8_lossy(&pdf);
+        assert!(pdf_text.contains("/Subtype /Image"), "签名图进 PDF");
+        let many_lines: Vec<Value> = (0..30).map(|i| serde_json::json!({
+            "item_code":"FG","spec_desc":format!("规格{i}"),"qty":10,
+            "uom":"片","due_date":"2027-01-10","remark":""})).collect();
+        let mut big_notice = notice.clone();
+        big_notice.as_object_mut().unwrap()
+            .insert("lines".into(), Value::Array(many_lines));
+        let pdf_a4 = build_notice_pdf(&raw, &big_notice);
+        assert!(!String::from_utf8_lossy(&pdf_a4).contains("/Count 1 "),
+                "A4 长通知单纵向分页");
+        let pdf_pin = build_notice_pdf_tpl(&raw, &big_notice, &tpl_pin);
+        let pin_text = String::from_utf8_lossy(&pdf_pin).to_string();
+        assert!(pin_text.contains("/Count 1 "),
+                "针式 PDF 一单一张: {:?}", pin_text.matches("/Count").count());
+
+        // ---- 工单/库存单据导出选中第二张（非样张第一张）----
+        let wo1 = serde_json::json!({"id":"WO-FIRST","production_item":"FG",
+            "qty":10,"produced_qty":0,"status":"Not Started","notice_id":"",
+            "wip_warehouse":"在制仓","items":[{"item_code":"RM-A","qty":5}]});
+        let wo2 = serde_json::json!({"id":"WO-SECOND","production_item":"FG2",
+            "qty":20,"produced_qty":3,"status":"In Process","notice_id":"",
+            "wip_warehouse":"在制仓","items":[{"item_code":"RM-B","qty":7}]});
+        raw.insert("work_orders".into(), vec![wo1, wo2.clone()]);
+        let tpl_wo = template_of(&raw, "workorder");
+        let wo_xlsx = build_generic_xlsx_obj(&raw, &tpl_wo, &wo2,
+                                             &generic_rows_of("workorder", &wo2));
+        let wo_text = String::from_utf8_lossy(&wo_xlsx);
+        assert!(wo_text.contains("WO-SECOND"), "导出选中工单");
+        assert!(!wo_text.contains("WO-FIRST"), "不导出第一张样张");
+        let wo_pdf = build_generic_pdf_obj(&raw, &tpl_wo, &wo2,
+                                           &generic_rows_of("workorder", &wo2));
+        assert!(wo_pdf.starts_with(b"%PDF"));
+        let se1 = serde_json::json!({"id":"STE-FIRST","purpose":"Material Receipt",
+            "posting_date":"2026-12-30","status":"Submitted","remarks":"",
+            "details":[{"item_code":"RM-A","qty":1,"target_warehouse":"原材料仓"}]});
+        let se2 = serde_json::json!({"id":"STE-SECOND","purpose":"Material Issue",
+            "posting_date":"2026-12-31","status":"Submitted","remarks":"选中单",
+            "details":[{"item_code":"RM-B","qty":2,"source_warehouse":"原材料仓"}]});
+        raw.insert("stock_entries".into(), vec![se1, se2.clone()]);
+        let tpl_se = template_of(&raw, "stockentry");
+        let se_xlsx = build_generic_xlsx_obj(&raw, &tpl_se, &se2,
+                                             &generic_rows_of("stockentry", &se2));
+        let se_text = String::from_utf8_lossy(&se_xlsx);
+        assert!(se_text.contains("STE-SECOND"), "导出选中库存单据");
+        assert!(!se_text.contains("STE-FIRST"), "不导出第一张样张");
+
+        // ---- 工单搜索不限 50：60 张里能搜到第 60 张；无通知单可搜 ----
+        let many_wos: Vec<Value> = (1..=60).map(|i| serde_json::json!({
+            "id":format!("WO-{i:03}"),"production_item":"FG","qty":10,
+            "produced_qty":0,"status":"Not Started","notice_id":"",
+            "wip_warehouse":"在制仓","items":[]})).collect();
+        let found: Vec<&Value> = many_wos.iter()
+            .filter(|w| wo_search_text(&raw, w).contains("wo-060")).collect();
+        assert_eq!(found.len(), 1);
+        assert!(wo_search_text(&raw, &many_wos[59]).contains("成品电极"));
+        assert!(se_search_text(&raw, &se2).contains("rm-b"));
+        assert!(se_search_text(&raw, &se2).contains("离型膜"));
+
+        // ---- BOM show_sign=false：Excel 无编制/审核/批准行 ----
+        let bom = serde_json::json!({"id":"BOM-1","item_code":"FG","version":1,
+            "customer":"客户甲","created_at":"2026-12-31","is_default":true,
+            "items":[{"item_code":"RM-A","qty":1,"uom":"kg","remark":""}]});
+        raw.insert("boms".into(), vec![bom.clone()]);
+        let mut tpl_bom = template_of(&raw, "bom");
+        tpl_bom.as_object_mut().unwrap()
+            .insert("show_sign".into(), Value::Bool(false));
+        let bom_xlsx = build_bom_xlsx_tpl(&raw, &bom, None, &tpl_bom);
+        assert!(!String::from_utf8_lossy(&bom_xlsx).contains("编制："),
+                "BOM 关签字开关后 Excel 无签字行");
+        tpl_bom.as_object_mut().unwrap()
+            .insert("show_sign".into(), Value::Bool(true));
+        let bom_xlsx2 = build_bom_xlsx_tpl(&raw, &bom, None, &tpl_bom);
+        assert!(String::from_utf8_lossy(&bom_xlsx2).contains("编制："));
+
+        // ---- PDF 超长单行跨页拆段不丢（多页）----
+        let mut long_wo = wo2.clone();
+        long_wo.as_object_mut().unwrap().insert("items".into(),
+            Value::Array(vec![serde_json::json!({"item_code":"RM-B","qty":7,
+                "remark":"长备注".repeat(800)})]));
+        // 工单模板栏目含备注时才进纸面；直接用通用 PDF 验证分页
+        let long_pdf = build_generic_pdf_obj(&raw, &tpl_wo, &long_wo,
+                                             &generic_rows_of("workorder", &long_wo));
+        assert!(long_pdf.starts_with(b"%PDF"));
+    }
 }

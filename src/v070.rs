@@ -150,11 +150,12 @@ pub(crate) fn template_of(raw: &HashMap<String, Vec<Value>>, kind: &str) -> Valu
 }
 pub(crate) fn tpl_margins(tpl: &Value) -> (f64, f64, f64, f64) {
     // (left, right, top, bottom) mm。逐字段缺省：种子/Go 模板边距键常缺失
-    // （Go omitempty），只改一个边距时其余三个不能变 0——缺失/≤0 按
-    // Go 默认 左5/右5/上5/下10，上限 40 与编辑器一致。
-    let one = |k: &str, d: f64| {
-        let v = fnum(tpl, k);
-        if !v.is_finite() || v <= 0.0 { d } else { v.min(40.0) }
+    // （Go omitempty），只改一个边距时其余三个不能变 0——键缺失按 Go 默认
+    // 左5/右5/上5/下10；键存在时显式 0 是合法边距（v0.10.0 允许 0），
+    // 负数钳到 0，上限 40 与编辑器一致。
+    let one = |k: &str, d: f64| match tpl.get(k).and_then(|x| x.as_f64()) {
+        Some(v) if v.is_finite() => v.clamp(0.0, 40.0),
+        _ => d,
     };
     (one("margin_left", 5.0), one("margin_right", 5.0),
      one("margin_top", 5.0), one("margin_bottom", 10.0))
@@ -164,6 +165,111 @@ pub(crate) fn tpl_margins(tpl: &Value) -> (f64, f64, f64, f64) {
 pub(crate) fn tpl_param(tpl: &Value, k: &str, d: f64, lo: f64, hi: f64) -> f64 {
     let v = fnum(tpl, k);
     if !v.is_finite() || v <= 0.0 { d } else { v.clamp(lo, hi) }
+}
+/// 允许显式 0 的模板参数（格内距 pad_x/pad_y）：键缺失才用默认值，
+/// 键存在且为 0 时就是 0（v0.10.0），预览/Excel/PDF 三处同口径。
+pub(crate) fn tpl_param0(tpl: &Value, k: &str, d: f64, lo: f64, hi: f64) -> f64 {
+    match tpl.get(k).and_then(|x| x.as_f64()) {
+        Some(v) if v.is_finite() => v.clamp(lo, hi),
+        _ => d,
+    }
+}
+pub(crate) fn tpl_pad_x(tpl: &Value) -> f64 { tpl_param0(tpl, "pad_x", 6.0, 0.0, 24.0) }
+pub(crate) fn tpl_pad_y(tpl: &Value) -> f64 { tpl_param0(tpl, "pad_y", 4.0, 0.0, 20.0) }
+/// 模板行高（px）作最小行高：长文本三处自动增高不截断（v0.10.0）。
+pub(crate) fn tpl_row_min_px(tpl: &Value, d: f64) -> f64 {
+    tpl_param(tpl, "row_height", d, 18.0, 90.0)
+}
+/// 估算文本在给定可用宽（与字号同单位）下的换行行数：CJK/全角按 1em、
+/// ASCII 按 0.55em、空格 0.3em，与 PDF wrap_text 无字体口径一致；
+/// 预览/Excel 用它算增高，宁可多留一行也不截断。
+pub(crate) fn est_wrap_lines(text: &str, avail_w: f64, font: f64) -> usize {
+    if font <= 0.0 { return 1; }
+    let avail = avail_w.max(font);
+    let mut total = 0usize;
+    for part in text.split('\n') {
+        if part.is_empty() { total += 1; continue; }
+        let mut lines = 1usize;
+        let mut cur = 0.0f64;
+        for c in part.chars() {
+            let w = if c == ' ' { 0.3 } else if (c as u32) < 0x80 { 0.55 } else { 1.0 } * font;
+            if cur > 0.0 && cur + w > avail {
+                lines += 1;
+                cur = w;
+            } else {
+                cur += w;
+            }
+        }
+        total += lines;
+    }
+    total.max(1)
+}
+/// 一行多格的所需高（pt/px 同单位）：max(最小行高, 各格换行行数×字号×字高
+/// + 上下格内距)。cells=(文字, 格宽)，pad_x 为单侧格内距。
+pub(crate) fn est_row_h(cells: &[(String, f64)], font: f64, lh: f64,
+                        pad_x: f64, pad_y: f64, min_h: f64) -> f64 {
+    let lines = cells.iter().map(|(t, w)| {
+        est_wrap_lines(t, (w - pad_x * 2.0).max(font), font)
+    }).max().unwrap_or(1);
+    (lines as f64 * font * lh + pad_y * 2.0).max(min_h)
+}
+/// Excel 行高（pt）：模板行高 px×0.75 作最小高，长文本按列宽（Excel 单位，
+/// 1 单位≈7px≈5.25pt）估算换行自动增高；格内距/字高倍数同样计入，
+/// 使模板参数在 Excel 里真实生效（与预览/PDF 同口径）。
+pub(crate) fn xlsx_row_ht(cells: &[(String, f64)], font_pt: f64, lh: f64,
+                          pad_x_px: f64, pad_y_px: f64, min_pt: f64) -> f64 {
+    let cells_pt: Vec<(String, f64)> = cells.iter()
+        .map(|(t, w)| (t.clone(), w * 5.25)).collect();
+    est_row_h(&cells_pt, font_pt, lh, pad_x_px * 0.75, pad_y_px * 0.75, min_pt)
+        .min(409.0) // Excel 行高上限 409pt
+}
+/// 部门确认跨列宽度（以 Excel 原表为准，Go xlsx.go 合并区）：标签 A:B、
+/// 技术 C、生产 D、采购 E:F、品质 G:H、财务 I。col_ws 为 9 列宽（任意单位），
+/// 返回 6 段宽；列数不足时按等分兜底。预览/PDF/Excel 三处同口径。
+pub(crate) fn dept_confirm_widths(col_ws: &[f64]) -> Vec<f64> {
+    if col_ws.len() >= 9 {
+        vec![
+            col_ws[0] + col_ws[1], col_ws[2], col_ws[3],
+            col_ws[4] + col_ws[5], col_ws[6] + col_ws[7], col_ws[8],
+        ]
+    } else {
+        let total: f64 = col_ws.iter().sum();
+        vec![total / 6.0; 6]
+    }
+}
+/// 模板死参数（母版锁定）判定：通知单除抬头 22 外全 10、BOM 标题 18/
+/// 右上 8/正文 10，字号设置对这两张不起作用，编辑器置灰注明；
+/// 工单/库存单据字号照模板设置。返回锁定说明（None=可编辑）。
+pub(crate) fn tpl_font_lock_note(kind: &str) -> Option<&'static str> {
+    match kind {
+        "notice" => Some("通知单字号按母版锁定：抬头 22 号、其余全 10 号，字号设置不生效"),
+        "bom" => Some("BOM 字号按母版锁定：标题 18 号、右上 8 号、正文 10 号，字号设置不生效"),
+        _ => None,
+    }
+}
+/// 锁定字号的母版值（编辑器置灰显示）：(标签, 母版值)。
+pub(crate) fn tpl_locked_font_values(kind: &str) -> Vec<(&'static str, &'static str)> {
+    match kind {
+        "notice" => vec![("正文字号", "10号"), ("标题字号", "22号"),
+                         ("信息栏字号", "10号"), ("表头字号", "10号"),
+                         ("页脚字号", "10号")],
+        "bom" => vec![("正文字号", "10号"), ("标题字号", "18号"),
+                      ("信息栏字号", "10号"), ("表头字号", "10号"),
+                      ("页脚字号", "9号")],
+        _ => Vec::new(),
+    }
+}
+/// 每张模板真正有效的显示开关（死开关不显示）：通知单五项全有效；
+/// BOM 只有编制/审核/批准，工单/库存单据只有确认/制表。
+pub(crate) fn tpl_show_switches(kind: &str) -> Vec<(&'static str, &'static str)> {
+    match kind {
+        "notice" => vec![("show_spare", "备品"), ("show_payment", "付款"),
+                         ("show_shipping", "发货"), ("show_freight", "运费"),
+                         ("show_sign", "审核/制表")],
+        "bom" => vec![("show_sign", "编制/审核/批准")],
+        "workorder" => vec![("show_sign", "生产确认/制表")],
+        _ => vec![("show_sign", "仓库确认/制表")],
+    }
 }
 /// 保存模板：id/kind/name/version 与栏目参数引用（field/orig/custom）锁定原始值，
 /// 只接受标题/编号/抬头/页面/字号/行高/边距/显隐/栏目文字/列宽/信息栏文字。
@@ -203,10 +309,8 @@ pub(crate) fn save_template(raw: &mut HashMap<String, Vec<Value>>, work: &Value)
     o.insert("margin_bottom".into(), serde_json::json!(mb));
     o.insert("line_height".into(),
              serde_json::json!(tpl_param(work, "line_height", 1.5, 1.0, 3.0)));
-    o.insert("pad_y".into(),
-             serde_json::json!(tpl_param(work, "pad_y", 4.0, 0.0, 20.0)));
-    o.insert("pad_x".into(),
-             serde_json::json!(tpl_param(work, "pad_x", 6.0, 0.0, 24.0)));
+    o.insert("pad_y".into(), serde_json::json!(tpl_pad_y(work)));
+    o.insert("pad_x".into(), serde_json::json!(tpl_pad_x(work)));
     // Go 版 font_size/row_height/title/info/header/footer_size 为 int，
     // 写浮点（如 65.0）会导致 Go 版整库读失败，一律整数落库
     for (k, lo, hi, dflt) in [("font_size", 10.0, 20.0, 13.0),
@@ -448,7 +552,7 @@ fn xlsx_cell(ref_: &str, style: i32, val: &str) -> String {
     }
 }
 fn xlsx_package(sheet: &str, styles: &str, workbook: &str) -> Vec<u8> {
-    xlsx_package_logo(sheet, styles, workbook, None)
+    xlsx_package_images(sheet, styles, workbook, &[])
 }
 /// logo 运行时从 exe/db 同目录 logo.png 读取（与种子库/字体同一口径）；
 /// logo 文件绝不进公开仓库，交付 zip 内附。缺失/非 PNG 返回 None 走文字抬头。
@@ -464,27 +568,80 @@ fn read_logo_png() -> Option<Vec<u8>> {
         None
     }
 }
-/// 带 logo 的 xlsx 打包（Go xlsx.go buildBOMXLSX 同结构）：sheet 须含
-/// <drawing r:id="rId1"/>，oneCellAnchor 锚 A1（A1:B3 合并区）。
-/// 注：Go 版 ext 为 582x120px 按 9525EMU/px 原样（6.06x1.25 英寸），
-/// 实测会压住标题与表头（LibreOffice 渲染）；这里按 PNG 实际比例把 ext
-/// 缩进 A1:B3 区（宽<=2.46in、高<=0.5in），结构与锚点仍同 Go 版。
+/// Excel 嵌入图（logo/签名）：oneCellAnchor 锚定单元格 + EMU 尺寸
+/// （914400 EMU/英寸，12700 EMU/pt）。data 为 PNG/JPEG 原始字节。
+pub(crate) struct XlsxImage {
+    pub(crate) data: Vec<u8>,
+    pub(crate) ext: &'static str, // "png" / "jpeg"
+    pub(crate) col: usize,
+    pub(crate) row: usize, // 0 起
+    pub(crate) col_off: u64,
+    pub(crate) row_off: u64,
+    pub(crate) cx: u64,
+    pub(crate) cy: u64,
+    pub(crate) name: String,
+}
 fn xlsx_package_logo(sheet: &str, styles: &str, workbook: &str,
                      logo: Option<&[u8]>) -> Vec<u8> {
+    // drawing 部件同 Go 版（锚 A1:B3 区）；ext 按 PNG 比例缩进合并区
+    // （Go 版原样 582x120px 会压住标题与表头，宽<=2.46in、高<=0.5in）
+    let images: Vec<XlsxImage> = match logo {
+        Some(png) => {
+            let (pw, ph) = if png.len() > 24 {
+                (be32(png, 16).unwrap_or(582).max(1) as f64,
+                 be32(png, 20).unwrap_or(120).max(1) as f64)
+            } else { (582.0, 120.0) };
+            let scale = (2_250_000.0 / pw).min(457_200.0 / ph);
+            vec![XlsxImage {
+                data: png.to_vec(), ext: "png", col: 0, row: 0,
+                col_off: 39370, row_off: 39370,
+                cx: (pw * scale) as u64, cy: (ph * scale) as u64,
+                name: "logo".into(),
+            }]
+        }
+        None => Vec::new(),
+    };
+    xlsx_package_images(sheet, styles, workbook, &images)
+}
+/// 带嵌入图的 xlsx 打包：sheet 须含 <drawing r:id="rId1"/>（有图时），
+/// 每张图一个 media 部件 + drawing 锚点，结构同 Go 版 logo 嵌入。
+fn xlsx_package_images(sheet: &str, styles: &str, workbook: &str,
+                       images: &[XlsxImage]) -> Vec<u8> {
     let wb_rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/></Relationships>";
     let root_rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>";
     let mut content_types = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/>");
-    if logo.is_some() {
+    if images.iter().any(|i| i.ext == "png") {
         content_types.push_str("<Default Extension=\"png\" ContentType=\"image/png\"/>");
+    }
+    if images.iter().any(|i| i.ext == "jpeg") {
+        content_types.push_str("<Default Extension=\"jpeg\" ContentType=\"image/jpeg\"/>");
     }
     content_types.push_str(
         "<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/><Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>");
-    if logo.is_some() {
+    if !images.is_empty() {
         content_types.push_str(
             "<Override PartName=\"/xl/drawings/drawing1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.drawing+xml\"/>");
     }
     content_types.push_str("</Types>");
+    let sheet_rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing\" Target=\"../drawings/drawing1.xml\"/></Relationships>";
+    let mut drawing = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<xdr:wsDr xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\">");
+    let mut draw_rels = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">");
+    for (i, img) in images.iter().enumerate() {
+        drawing.push_str(&format!(
+            "<xdr:oneCellAnchor><xdr:from><xdr:col>{}</xdr:col><xdr:colOff>{}</xdr:colOff><xdr:row>{}</xdr:row><xdr:rowOff>{}</xdr:rowOff></xdr:from><xdr:ext cx=\"{}\" cy=\"{}\"/><xdr:pic><xdr:nvPicPr><xdr:cNvPr id=\"{}\" name=\"{}\"/><xdr:cNvPicPr/></xdr:nvPicPr><xdr:blipFill><a:blip xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" r:embed=\"rId{}\"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{}\" cy=\"{}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic><xdr:clientData/></xdr:oneCellAnchor>",
+            img.col, img.col_off, img.row, img.row_off, img.cx, img.cy,
+            i + 2, xml_esc(&img.name), i + 1, img.cx, img.cy));
+        draw_rels.push_str(&format!(
+            "<Relationship Id=\"rId{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"../media/image{}.{}\" />",
+            i + 1, i + 1, img.ext).replace("\" />", "\"/>"));
+    }
+    drawing.push_str("</xdr:wsDr>");
+    draw_rels.push_str("</Relationships>");
+    let media_names: Vec<String> = images.iter().enumerate()
+        .map(|(i, img)| format!("xl/media/image{}.{}", i + 1, img.ext)).collect();
     let mut files: Vec<(&str, &[u8])> = vec![
         ("[Content_Types].xml", content_types.as_bytes()),
         ("_rels/.rels", root_rels.as_bytes()),
@@ -493,25 +650,13 @@ fn xlsx_package_logo(sheet: &str, styles: &str, workbook: &str,
         ("xl/styles.xml", styles.as_bytes()),
         ("xl/worksheets/sheet1.xml", sheet.as_bytes()),
     ];
-    // drawing 部件同 Go 版（锚 A1:B3 区）；ext 按 PNG 比例缩进合并区
-    let sheet_rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing\" Target=\"../drawings/drawing1.xml\"/></Relationships>";
-    let (cx, cy) = match logo {
-        Some(png) if png.len() > 24 => {
-            let (pw, ph) = (be32(png, 16).unwrap_or(582).max(1) as f64,
-                            be32(png, 20).unwrap_or(120).max(1) as f64);
-            let scale = (2_250_000.0 / pw).min(457_200.0 / ph);
-            ((pw * scale) as u64, (ph * scale) as u64)
-        }
-        _ => (2_217_420, 457_200),
-    };
-    let drawing = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<xdr:wsDr xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><xdr:oneCellAnchor><xdr:from><xdr:col>0</xdr:col><xdr:colOff>39370</xdr:colOff><xdr:row>0</xdr:row><xdr:rowOff>39370</xdr:rowOff></xdr:from><xdr:ext cx=\"{cx}\" cy=\"{cy}\"/><xdr:pic><xdr:nvPicPr><xdr:cNvPr id=\"2\" name=\"logo\"/><xdr:cNvPicPr/></xdr:nvPicPr><xdr:blipFill><a:blip xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" r:embed=\"rId1\"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{cx}\" cy=\"{cy}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic><xdr:clientData/></xdr:oneCellAnchor></xdr:wsDr>");
-    let draw_rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"../media/image1.png\"/></Relationships>";
-    if let Some(png) = logo {
+    if !images.is_empty() {
         files.push(("xl/worksheets/_rels/sheet1.xml.rels", sheet_rels.as_bytes()));
         files.push(("xl/drawings/drawing1.xml", drawing.as_bytes()));
         files.push(("xl/drawings/_rels/drawing1.xml.rels", draw_rels.as_bytes()));
-        files.push(("xl/media/image1.png", png));
+        for (img, name) in images.iter().zip(&media_names) {
+            files.push((name.as_str(), &img.data));
+        }
     }
     zip_store(&files)
 }
@@ -564,7 +709,11 @@ pub(crate) fn build_list_xlsx(title: &str, heads: &[String], widths: &[f64],
     }
     sheet.push_str("</row>");
     for (r, row) in rows.iter().enumerate() {
-        sheet.push_str(&format!("<row r=\"{}\">", r + 2));
+        // 长文本自动增高不截断（行高作最小高口径同纸面）
+        let cells: Vec<(String, f64)> = row.iter().enumerate()
+            .map(|(i, v)| (v.clone(), widths.get(i).copied().unwrap_or(12.0))).collect();
+        let ht = xlsx_row_ht(&cells, 10.0, 1.5, 6.0, 4.0, 15.0);
+        sheet.push_str(&format!("<row r=\"{}\" ht=\"{ht:.1}\" customHeight=\"1\">", r + 2));
         for (i, v) in row.iter().enumerate() {
             sheet.push_str(&xlsx_cell(&format!("{}{}", col_letter(i), r + 2), 0, v));
         }
@@ -576,7 +725,7 @@ pub(crate) fn build_list_xlsx(title: &str, heads: &[String], widths: &[f64],
             col_letter(heads.len() - 1), rows.len() + 1));
     }
     sheet.push_str("<pageMargins left=\"0.3\" right=\"0.3\" top=\"0.4\" bottom=\"0.4\" header=\"0.1\" footer=\"0.1\"/><pageSetup paperSize=\"9\" orientation=\"landscape\" fitToWidth=\"1\" fitToHeight=\"0\"/></worksheet>");
-    let styles = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><fonts count=\"2\"><font><sz val=\"10\"/><name val=\"微软雅黑\"/><family val=\"2\"/><charset val=\"134\"/></font><font><b/><sz val=\"10\"/><name val=\"微软雅黑\"/><family val=\"2\"/><charset val=\"134\"/></font></fonts><fills count=\"3\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill><fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFF2F4F7\"/></patternFill></fill></fills><borders count=\"2\"><border/><border><left style=\"thin\"/><right style=\"thin\"/><top style=\"thin\"/><bottom style=\"thin\"/></border></borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><cellXfs count=\"2\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"1\" applyBorder=\"1\"><alignment vertical=\"center\"/></xf><xf numFmtId=\"0\" fontId=\"1\" fillId=\"2\" borderId=\"1\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\"><alignment horizontal=\"center\" vertical=\"center\"/></xf></cellXfs></styleSheet>";
+    let styles = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><fonts count=\"2\"><font><sz val=\"10\"/><name val=\"微软雅黑\"/><family val=\"2\"/><charset val=\"134\"/></font><font><b/><sz val=\"10\"/><name val=\"微软雅黑\"/><family val=\"2\"/><charset val=\"134\"/></font></fonts><fills count=\"3\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill><fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFF2F4F7\"/></patternFill></fill></fills><borders count=\"2\"><border/><border><left style=\"thin\"/><right style=\"thin\"/><top style=\"thin\"/><bottom style=\"thin\"/></border></borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><cellXfs count=\"2\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment vertical=\"center\" wrapText=\"1\"/></xf><xf numFmtId=\"0\" fontId=\"1\" fillId=\"2\" borderId=\"1\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\"><alignment horizontal=\"center\" vertical=\"center\"/></xf></cellXfs></styleSheet>";
     let workbook = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"{}\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>",
         xml_esc(title));
@@ -590,7 +739,7 @@ fn build_bom_xlsx_with_logo(raw: &HashMap<String, Vec<Value>>, bom: &Value,
                             logo: Option<&[u8]>) -> Vec<u8> {
     build_bom_xlsx_tpl(raw, bom, logo, &template_of(raw, "bom"))
 }
-fn build_bom_xlsx_tpl(raw: &HashMap<String, Vec<Value>>, bom: &Value,
+pub(crate) fn build_bom_xlsx_tpl(raw: &HashMap<String, Vec<Value>>, bom: &Value,
                       logo: Option<&[u8]>, tpl_in: &Value) -> Vec<u8> {
     let tpl = tpl_in.clone();
     let prod_name = find_in(raw, "items", "code", &s(bom, "item_code"))
@@ -611,8 +760,10 @@ fn build_bom_xlsx_tpl(raw: &HashMap<String, Vec<Value>>, bom: &Value,
     let widths = scaled_widths(&tpl,
         &[7.5703125, 21.28515625, 70.28515625, 14.140625, 16.7109375, 17.7109375],
         &[5.1, 14.4, 47.6, 9.6, 11.3, 12.0], scale);
-    let row_ht = (fnum(&tpl, "row_height") * 0.75).clamp(12.0, 60.0);
-    let row_ht = if row_ht <= 0.0 { 19.5 } else { row_ht };
+    // 模板行高作最小高（px->pt），长文本按列宽估算换行自动增高
+    let row_min = tpl_row_min_px(&tpl, 26.0) * 0.75;
+    let lh = tpl_param(&tpl, "line_height", 1.5, 1.0, 3.0);
+    let (pad_x, pad_y) = (tpl_pad_x(&tpl), tpl_pad_y(&tpl));
     let mut sh = String::new();
     sh.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n");
     sh.push_str("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">");
@@ -626,9 +777,10 @@ fn build_bom_xlsx_tpl(raw: &HashMap<String, Vec<Value>>, bom: &Value,
                              i + 1, i + 1, w));
     }
     sh.push_str("</cols><sheetData>");
+    let company = s(&tpl, "company");
     sh.push_str(&format!("<row r=\"1\" ht=\"13\" customHeight=\"1\">{}{}{}{}{}</row>",
         // 有 logo 时 A1:B3 为图片区留空（同 Go 版）；无 logo 回退文字抬头
-        xlsx_cell("A1", 0, if logo.is_some() { "" } else { "荃鼎医疗" }),
+        xlsx_cell("A1", 0, if logo.is_some() { "" } else { company.as_str() }),
         xlsx_cell("B1", 0, ""),
         xlsx_cell("C1", 1, &s(&tpl, "title")),
         xlsx_cell("E1", 2, "文件编号 ："), xlsx_cell("F1", 3, &s(bom, "item_code"))));
@@ -637,12 +789,21 @@ fn build_bom_xlsx_tpl(raw: &HashMap<String, Vec<Value>>, bom: &Value,
     sh.push_str(&format!("<row r=\"3\" ht=\"13\" customHeight=\"1\">{}<c r=\"F3\" s=\"10\"><v>{}</v></c></row>",
         xlsx_cell("E3", 2, "制定日期：："), serial));
     sh.push_str("<row r=\"4\" ht=\"6\" customHeight=\"1\"></row>");
-    sh.push_str(&format!("<row r=\"5\" ht=\"22\" customHeight=\"1\">{}{}{}</row>",
-        xlsx_cell("A5", 4, &format!("客户名称：{}", s(bom, "customer"))),
-        xlsx_cell("C5", 4, &format!("产品编码：{}", s(bom, "item_code"))),
-        xlsx_cell("D5", 4, &format!("产品名称：{prod_name}"))));
+    let info_cells = [
+        (format!("客户名称：{}", s(bom, "customer")), widths[0] + widths[1]),
+        (format!("产品编码：{}", s(bom, "item_code")), widths[2]),
+        (format!("产品名称：{prod_name}"), widths[3] + widths[4] + widths[5]),
+    ];
+    let info_ht = xlsx_row_ht(&info_cells, 10.0, lh, pad_x, pad_y, 22.0);
+    sh.push_str(&format!("<row r=\"5\" ht=\"{info_ht:.1}\" customHeight=\"1\">{}{}{}</row>",
+        xlsx_cell("A5", 4, &info_cells[0].0),
+        xlsx_cell("C5", 4, &info_cells[1].0),
+        xlsx_cell("D5", 4, &info_cells[2].0)));
     let heads = tpl_heads(&tpl, &["序号", "物料编码", "物料名称", "单位", "单件用量", "备注"]);
-    sh.push_str("<row r=\"6\" ht=\"23\" customHeight=\"1\">");
+    let head_cells: Vec<(String, f64)> = heads.iter().enumerate()
+        .map(|(i, h)| (h.clone(), widths.get(i).copied().unwrap_or(12.0))).collect();
+    let head_ht = xlsx_row_ht(&head_cells, 10.0, lh, pad_x, pad_y, 23.0);
+    sh.push_str(&format!("<row r=\"6\" ht=\"{head_ht:.1}\" customHeight=\"1\">"));
     for (i, hd) in heads.iter().enumerate() {
         sh.push_str(&xlsx_cell(&format!("{}6", col_letter(i)), 5, hd));
     }
@@ -651,9 +812,16 @@ fn build_bom_xlsx_tpl(raw: &HashMap<String, Vec<Value>>, bom: &Value,
     let cols = tpl.get("cols").and_then(|c| c.as_array()).cloned().unwrap_or_default();
     for (i, r) in rows.iter().enumerate() {
         let rn = 7 + i;
-        sh.push_str(&format!("<row r=\"{rn}\" ht=\"{row_ht}\" customHeight=\"1\">"));
         let vals = [r.no.clone(), r.code.clone(), r.name.clone(), r.uom.clone(),
                     r.qty_text.clone(), r.remark.clone()];
+        let cells: Vec<(String, f64)> = vals.iter().enumerate().map(|(ci, v)| {
+            let custom = cols.get(ci).filter(|c| s(c, "field") == "custom")
+                .map(|c| s(c, "custom"));
+            (custom.unwrap_or_else(|| v.clone()),
+             widths.get(ci).copied().unwrap_or(12.0))
+        }).collect();
+        let ht = xlsx_row_ht(&cells, 10.0, lh, pad_x, pad_y, row_min);
+        sh.push_str(&format!("<row r=\"{rn}\" ht=\"{ht:.1}\" customHeight=\"1\">"));
         for (ci, v) in vals.iter().enumerate() {
             let custom = cols.get(ci).filter(|c| s(c, "field") == "custom")
                 .map(|c| s(c, "custom"));
@@ -664,14 +832,22 @@ fn build_bom_xlsx_tpl(raw: &HashMap<String, Vec<Value>>, bom: &Value,
         sh.push_str("</row>");
     }
     let sign_row = 7 + rows.len();
-    sh.push_str(&format!("<row r=\"{sign_row}\" ht=\"44\" customHeight=\"1\">{}{}{}</row>",
-        xlsx_cell(&format!("A{sign_row}"), 8, "编制："),
-        xlsx_cell(&format!("C{sign_row}"), 9, "审核："),
-        xlsx_cell(&format!("D{sign_row}"), 9, "批准：")));
+    let show_sign = tpl.get("show_sign").and_then(|x| x.as_bool()).unwrap_or(true);
+    if show_sign {
+        sh.push_str(&format!("<row r=\"{sign_row}\" ht=\"44\" customHeight=\"1\">{}{}{}</row>",
+            xlsx_cell(&format!("A{sign_row}"), 8, "编制："),
+            xlsx_cell(&format!("C{sign_row}"), 9, "审核："),
+            xlsx_cell(&format!("D{sign_row}"), 9, "批准：")));
+    }
     sh.push_str("</sheetData>");
-    sh.push_str(&format!("<mergeCells count=\"5\"><mergeCell ref=\"A1:B3\"/><mergeCell ref=\"C1:D3\"/><mergeCell ref=\"A5:B5\"/><mergeCell ref=\"D5:F5\"/><mergeCell ref=\"A{sign_row}:B{sign_row}\"/></mergeCells>"));
+    if show_sign {
+        sh.push_str(&format!("<mergeCells count=\"5\"><mergeCell ref=\"A1:B3\"/><mergeCell ref=\"C1:D3\"/><mergeCell ref=\"A5:B5\"/><mergeCell ref=\"D5:F5\"/><mergeCell ref=\"A{sign_row}:B{sign_row}\"/></mergeCells>"));
+    } else {
+        sh.push_str("<mergeCells count=\"4\"><mergeCell ref=\"A1:B3\"/><mergeCell ref=\"C1:D3\"/><mergeCell ref=\"A5:B5\"/><mergeCell ref=\"D5:F5\"/></mergeCells>");
+    }
     sh.push_str(&page_xml);
-    sh.push_str(&format!("<headerFooter><oddFooter>&amp;C第 &amp;P 页 / 共 &amp;N 页&amp;R表单编号：{}</oddFooter></headerFooter>",
+    // 页脚 9 号与 PDF/预览一致（母版锁定口径）
+    sh.push_str(&format!("<headerFooter><oddFooter>&amp;9&amp;C第 &amp;P 页 / 共 &amp;N 页&amp;R表单编号：{}</oddFooter></headerFooter>",
                          xml_esc(&s(&tpl, "form_no"))));
     if logo.is_some() {
         sh.push_str("<drawing r:id=\"rId1\"/>");
@@ -731,14 +907,17 @@ fn date_serial(date: &str) -> f64 {
 }
 
 /// 生产通知单导出 Excel（Go buildNoticeXLSX）：除抬头 22 外全 10 号（仅限该单），
-/// 一页宽高、部门确认固定格式、显隐照模板；栏目文字/列宽/信息栏/页面同步模板。
+/// 只缩宽纵向分页（针式纸一单一张 fit 宽高）、部门确认跨列同原表、审核/制表
+/// 签名图片嵌入（无图回退姓名，与预览一致）、长文本行高自动增高。
 pub(crate) fn build_notice_xlsx(raw: &HashMap<String, Vec<Value>>, n: &Value) -> Vec<u8> {
     build_notice_xlsx_tpl(raw, n, &template_of(raw, "notice"))
 }
-fn build_notice_xlsx_tpl(raw: &HashMap<String, Vec<Value>>, n: &Value,
+pub(crate) fn build_notice_xlsx_tpl(raw: &HashMap<String, Vec<Value>>, n: &Value,
                          tpl_in: &Value) -> Vec<u8> {
     let tpl = tpl_in.clone();
-    let (page_xml, content_w) = page_setup_xml(&tpl, 1);
+    // 只缩宽、纵向自动分页；针式纸保留一单一张（宽高都缩到一页）
+    let fit = if s(&tpl, "page_size").starts_with("针式") { 1 } else { 2 };
+    let (page_xml, content_w) = page_setup_xml(&tpl, fit);
     let scale = {
         let sc = content_w / 200.0;
         if sc <= 0.0 { 1.0 } else { sc }
@@ -746,10 +925,14 @@ fn build_notice_xlsx_tpl(raw: &HashMap<String, Vec<Value>>, n: &Value,
     let widths = scaled_widths(&tpl,
         &[4.6, 14.9, 14.0, 25.4, 8.3, 8.7, 7.6, 9.8, 15.1],
         &[4.26, 13.71, 12.9, 23.42, 7.65, 8.06, 7.03, 9.03, 13.94], scale);
-    let row_ht = (fnum(&tpl, "row_height") * 0.75).clamp(15.0, 90.0);
+    let row_min = tpl_row_min_px(&tpl, 65.0) * 0.75;
+    let lh = tpl_param(&tpl, "line_height", 1.5, 1.0, 3.0);
+    let (pad_x, pad_y) = (tpl_pad_x(&tpl), tpl_pad_y(&tpl));
+    let total_w: f64 = widths.iter().sum();
+    let mut images: Vec<XlsxImage> = Vec::new();
     let mut sh = String::new();
     sh.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n");
-    sh.push_str("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">");
+    sh.push_str("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">");
     sh.push_str("<sheetPr><pageSetUpPr fitToPage=\"1\"/></sheetPr>");
     sh.push_str("<sheetViews><sheetView workbookViewId=\"0\"/></sheetViews><sheetFormatPr defaultRowHeight=\"15\"/>");
     sh.push_str("<cols>");
@@ -758,7 +941,8 @@ fn build_notice_xlsx_tpl(raw: &HashMap<String, Vec<Value>>, n: &Value,
                              i + 1, i + 1, w));
     }
     sh.push_str("</cols><sheetData>");
-    sh.push_str(&format!("<row r=\"1\" ht=\"34\" customHeight=\"1\">{}</row>",
+    let title_ht = xlsx_row_ht(&[(s(&tpl, "title"), total_w)], 22.0, lh, pad_x, pad_y, 34.0);
+    sh.push_str(&format!("<row r=\"1\" ht=\"{title_ht:.1}\" customHeight=\"1\">{}</row>",
                          xlsx_cell("A1", 1, &s(&tpl, "title"))));
     let infos = tpl.get("infos").and_then(|c| c.as_array()).cloned().unwrap_or_default();
     let info_text = if infos.is_empty() {
@@ -770,7 +954,8 @@ fn build_notice_xlsx_tpl(raw: &HashMap<String, Vec<Value>>, n: &Value,
                                        info_val(raw, n, &s(inf, "field"), Some(inf))))
             .collect::<Vec<_>>().join("   ")
     };
-    sh.push_str(&format!("<row r=\"2\" ht=\"20\" customHeight=\"1\">{}</row>",
+    let info_ht = xlsx_row_ht(&[(info_text.clone(), total_w)], 10.0, lh, pad_x, pad_y, 20.0);
+    sh.push_str(&format!("<row r=\"2\" ht=\"{info_ht:.1}\" customHeight=\"1\">{}</row>",
                          xlsx_cell("A2", 2, &info_text)));
     let mut heads = tpl_heads(&tpl, &["序号", "产品编号", "产品名称",
         "带扣/带线/其他规格描述", "凝胶规格", "基材规格&颜色", "订单数量",
@@ -781,7 +966,10 @@ fn build_notice_xlsx_tpl(raw: &HashMap<String, Vec<Value>>, n: &Value,
     if heads.get(5).map(|h| h.as_str()) == Some("基材规格&颜色") {
         heads[5] = "基材规格&\n颜色".into();
     }
-    sh.push_str("<row r=\"3\" ht=\"32\" customHeight=\"1\">");
+    let head_cells: Vec<(String, f64)> = heads.iter().enumerate()
+        .map(|(i, h)| (h.clone(), widths.get(i).copied().unwrap_or(12.0))).collect();
+    let head_ht = xlsx_row_ht(&head_cells, 10.0, lh, pad_x, pad_y, 32.0);
+    sh.push_str(&format!("<row r=\"3\" ht=\"{head_ht:.1}\" customHeight=\"1\">"));
     for (i, hd) in heads.iter().enumerate() {
         sh.push_str(&xlsx_cell(&format!("{}3", col_letter(i)), 3, hd));
     }
@@ -789,14 +977,19 @@ fn build_notice_xlsx_tpl(raw: &HashMap<String, Vec<Value>>, n: &Value,
     let cols = tpl.get("cols").and_then(|c| c.as_array()).cloned().unwrap_or_default();
     let mut rn = 4usize;
     for (i, ln) in notice_lines_of(n).iter().enumerate() {
-        sh.push_str(&format!("<row r=\"{rn}\" ht=\"{row_ht}\" customHeight=\"1\">"));
-        for ci in 0..9 {
+        let texts: Vec<String> = (0..9).map(|ci| {
             let field = cols.get(ci).map(|c| s(c, "field"))
                 .unwrap_or_else(|| ["no", "item_code", "item_name", "spec_desc",
                     "gel_spec", "substrate", "qty_uom", "due_date", "remark"][ci].into());
-            let text = field_val(raw, ln, &field, i, cols.get(ci));
+            field_val(raw, ln, &field, i, cols.get(ci))
+        }).collect();
+        let cells: Vec<(String, f64)> = texts.iter().enumerate()
+            .map(|(ci, v)| (v.clone(), widths.get(ci).copied().unwrap_or(12.0))).collect();
+        let ht = xlsx_row_ht(&cells, 10.0, lh, pad_x, pad_y, row_min);
+        sh.push_str(&format!("<row r=\"{rn}\" ht=\"{ht:.1}\" customHeight=\"1\">"));
+        for (ci, text) in texts.iter().enumerate() {
             let style = if [3, 8].contains(&ci) { 5 } else { 4 };
-            sh.push_str(&xlsx_cell(&format!("{}{rn}", col_letter(ci)), style, &text));
+            sh.push_str(&xlsx_cell(&format!("{}{rn}", col_letter(ci)), style, text));
         }
         sh.push_str("</row>");
         rn += 1;
@@ -806,7 +999,12 @@ fn build_notice_xlsx_tpl(raw: &HashMap<String, Vec<Value>>, n: &Value,
     if show("show_spare") {
         let spare = s(n, "spare_note");
         let spare = if spare.is_empty() { "/".to_string() } else { spare };
-        sh.push_str(&format!("<row r=\"{rn}\" ht=\"20\" customHeight=\"1\">"));
+        let spare_cells = [
+            ("备品说明：".to_string(), widths[0] + widths[1] + widths[2]),
+            (spare.clone(), widths[3..].iter().sum()),
+        ];
+        let spare_ht = xlsx_row_ht(&spare_cells, 10.0, lh, pad_x, pad_y, 20.0);
+        sh.push_str(&format!("<row r=\"{rn}\" ht=\"{spare_ht:.1}\" customHeight=\"1\">"));
         for ci in 0..9 {
             let v = match ci { 0 => "备品说明：", 3 => spare.as_str(), _ => "" };
             sh.push_str(&xlsx_cell(&format!("{}{rn}", col_letter(ci)), 5, v));
@@ -816,8 +1014,13 @@ fn build_notice_xlsx_tpl(raw: &HashMap<String, Vec<Value>>, n: &Value,
         merges.push(format!("D{rn}:I{rn}"));
         rn += 1;
     }
-    // 文件确认部门固定格式
-    sh.push_str(&format!("<row r=\"{rn}\" ht=\"25.5\" customHeight=\"1\">"));
+    // 文件确认部门固定格式（跨列同 Excel 原表：A:B/C/D/E:F/G:H/I）
+    let dept_ws = dept_confirm_widths(&widths);
+    let dept_cells: Vec<(String, f64)> = ["文件确认部门：", "技术部：", "生产部：",
+        "采购部：", "品质部：", "财务部："].iter().enumerate()
+        .map(|(i, v)| (v.to_string(), dept_ws[i])).collect();
+    let dept_ht = xlsx_row_ht(&dept_cells, 10.0, lh, pad_x, pad_y, 25.5);
+    sh.push_str(&format!("<row r=\"{rn}\" ht=\"{dept_ht:.1}\" customHeight=\"1\">"));
     for (ci, v) in ["文件确认部门：", "", "技术部：", "生产部：", "采购部：", "",
                     "品质部：", "", "财务部："].iter().enumerate() {
         sh.push_str(&xlsx_cell(&format!("{}{rn}", col_letter(ci)), 5, v));
@@ -827,7 +1030,10 @@ fn build_notice_xlsx_tpl(raw: &HashMap<String, Vec<Value>>, n: &Value,
     merges.push(format!("E{rn}:F{rn}"));
     merges.push(format!("G{rn}:H{rn}"));
     rn += 1;
-    sh.push_str(&format!("<row r=\"{rn}\" ht=\"25.5\" customHeight=\"1\">"));
+    let date_cells: Vec<(String, f64)> = ["", "日期：", "日期：", "日期：", "日期：", "日期"]
+        .iter().enumerate().map(|(i, v)| (v.to_string(), dept_ws[i])).collect();
+    let date_ht = xlsx_row_ht(&date_cells, 10.0, lh, pad_x, pad_y, 25.5);
+    sh.push_str(&format!("<row r=\"{rn}\" ht=\"{date_ht:.1}\" customHeight=\"1\">"));
     for (ci, v) in ["", "", "日期：", "日期：", "日期：", "", "日期：", "", "日期"]
         .iter().enumerate() {
         sh.push_str(&xlsx_cell(&format!("{}{rn}", col_letter(ci)), 5, v));
@@ -844,7 +1050,8 @@ fn build_notice_xlsx_tpl(raw: &HashMap<String, Vec<Value>>, n: &Value,
     let section = |sh: &mut String, rn: &mut usize, merges: &mut Vec<String>,
                        on: bool, text: String| {
         if !on { return; }
-        sh.push_str(&format!("<row r=\"{rn}\" ht=\"18\" customHeight=\"1\">{}</row>",
+        let ht = xlsx_row_ht(&[(text.clone(), total_w)], 10.0, lh, pad_x, pad_y, 18.0);
+        sh.push_str(&format!("<row r=\"{rn}\" ht=\"{ht:.1}\" customHeight=\"1\">{}</row>",
                              xlsx_cell(&format!("A{rn}"), 6, &text)));
         merges.push(format!("A{rn}:I{rn}"));
         *rn += 1;
@@ -859,16 +1066,47 @@ fn build_notice_xlsx_tpl(raw: &HashMap<String, Vec<Value>>, n: &Value,
     section(&mut sh, &mut rn, &mut merges, show("show_freight"),
             format!("运费支付： {}", check(&["客户已预付", "到付", "我司承担"], &[s(n, "freight")])));
     if show("show_sign") {
-        sh.push_str(&format!("<row r=\"{rn}\" ht=\"22\" customHeight=\"1\">{}{}</row>",
-            xlsx_cell(&format!("A{rn}"), 6, &format!("审核：{}", s(n, "auditor"))),
-            xlsx_cell(&format!("F{rn}"), 6, &format!("制表：{}", s(n, "maker")))));
+        // 签名图片嵌入（与预览同尺寸高 25.5pt）；无图回退姓名文字
+        let auditor_sig = signature_image(raw, &s(n, "auditor"));
+        let maker_sig = signature_image(raw, &s(n, "maker"));
+        let has_sig = auditor_sig.is_some() || maker_sig.is_some();
+        let sign_ht = if has_sig { 30.0 } else { 22.0 };
+        sh.push_str(&format!("<row r=\"{rn}\" ht=\"{sign_ht}\" customHeight=\"1\">{}{}</row>",
+            xlsx_cell(&format!("A{rn}"), 6, &if auditor_sig.is_some() {
+                "审核：".to_string()
+            } else {
+                format!("审核：{}", s(n, "auditor"))
+            }),
+            xlsx_cell(&format!("F{rn}"), 6, &if maker_sig.is_some() {
+                "制表：".to_string()
+            } else {
+                format!("制表：{}", s(n, "maker"))
+            })));
+        // 锚点：审核图在 B 列、制表图在 G 列（标签文字之后），行 rn（1 起）
+        for (sig, col, label) in [(auditor_sig, 1usize, "审核签名"),
+                                  (maker_sig, 6usize, "制表签名")] {
+            if let Some(sig) = sig {
+                let (sw, sh_pt) = sig_display_pt(sig.w, sig.h);
+                images.push(XlsxImage {
+                    data: sig.data, ext: sig.ext, col, row: rn - 1,
+                    col_off: 0, row_off: 28575, // 2.25pt
+                    cx: (sw * 12700.0) as u64, cy: (sh_pt * 12700.0) as u64,
+                    name: label.into(),
+                });
+            }
+        }
         merges.push(format!("A{rn}:E{rn}"));
         merges.push(format!("F{rn}:I{rn}"));
         rn += 1;
     }
-    sh.push_str(&format!("<row r=\"{rn}\" ht=\"20\" customHeight=\"1\">{}{}</row>",
-        xlsx_cell(&format!("A{rn}"), 6, &s(&tpl, "company")),
-        xlsx_cell(&format!("F{rn}"), 6, &format!("表单编号：{}", s(&tpl, "form_no")))));
+    let foot_cells = [
+        (s(&tpl, "company"), widths[0..5].iter().sum()),
+        (format!("表单编号：{}", s(&tpl, "form_no")), widths[5..].iter().sum()),
+    ];
+    let foot_ht = xlsx_row_ht(&foot_cells, 10.0, lh, pad_x, pad_y, 20.0);
+    sh.push_str(&format!("<row r=\"{rn}\" ht=\"{foot_ht:.1}\" customHeight=\"1\">{}{}</row>",
+        xlsx_cell(&format!("A{rn}"), 6, &foot_cells[0].0),
+        xlsx_cell(&format!("F{rn}"), 6, &foot_cells[1].0)));
     merges.push(format!("A{rn}:E{rn}"));
     merges.push(format!("F{rn}:I{rn}"));
     sh.push_str("</sheetData>");
@@ -878,6 +1116,9 @@ fn build_notice_xlsx_tpl(raw: &HashMap<String, Vec<Value>>, n: &Value,
     }
     sh.push_str("</mergeCells>");
     sh.push_str(&page_xml);
+    if !images.is_empty() {
+        sh.push_str("<drawing r:id=\"rId1\"/>");
+    }
     sh.push_str("</worksheet>");
     let styles = concat!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n",
@@ -901,7 +1142,7 @@ fn build_notice_xlsx_tpl(raw: &HashMap<String, Vec<Value>>, n: &Value,
         "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\"/></xf>",
         "</cellXfs><cellStyles count=\"1\"><cellStyle name=\"常规\" xfId=\"0\" builtinId=\"0\"/></cellStyles></styleSheet>");
     let workbook = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>";
-    xlsx_package(&sh, styles, workbook)
+    xlsx_package_images(&sh, styles, workbook, &images)
 }
 
 
@@ -926,12 +1167,29 @@ pub(crate) fn generic_sample(raw: &HashMap<String, Vec<Value>>, kind: &str)
         (e, details)
     }
 }
-/// 工单/库存单据导出 Excel：页面/边距/列宽/字号/行高照模板，
-/// 一页宽，页脚表单编号。tpl 可传未保存的编辑中模板（样张验证）。
+/// 实际单据的明细行（工单 items / 库存单据 details）。
+pub(crate) fn generic_rows_of(kind: &str, obj: &Value) -> Vec<Value> {
+    if kind == "workorder" {
+        wo_items_of(obj)
+    } else {
+        obj.get("details").and_then(|d| d.as_array()).cloned().unwrap_or_default()
+    }
+}
+/// 工单/库存单据导出 Excel（样张）：模板页用第一张单据核对版式。
 pub(crate) fn build_generic_xlsx(raw: &HashMap<String, Vec<Value>>,
                                  tpl: &Value) -> Vec<u8> {
     let kind = s(tpl, "kind");
     let (obj, rows_data) = generic_sample(raw, &kind);
+    build_generic_xlsx_obj(raw, tpl, &obj, &rows_data)
+}
+/// 工单/库存单据导出 Excel（选中实际单据）：页面/边距/列宽/字号照模板，
+/// 行高作最小高、长文本自动增高，只缩宽纵向分页。
+pub(crate) fn build_generic_xlsx_obj(raw: &HashMap<String, Vec<Value>>,
+                                     tpl: &Value, obj: &Value,
+                                     rows_data: &[Value]) -> Vec<u8> {
+    let kind = s(tpl, "kind");
+    let obj = obj.clone();
+    let rows_data: Vec<Value> = rows_data.to_vec();
     let cols = tpl.get("cols").and_then(|c| c.as_array()).cloned().unwrap_or_default();
     let infos = tpl.get("infos").and_then(|c| c.as_array()).cloned().unwrap_or_default();
     let (page_xml, content_w) = page_setup_xml(tpl, 2);
@@ -945,7 +1203,10 @@ pub(crate) fn build_generic_xlsx(raw: &HashMap<String, Vec<Value>>,
     let (fs, title_fs, info_fs, head_fs, foot_fs) = (
         pt("font_size", 13.0), pt("title_size", 29.0), pt("info_size", 13.0),
         pt("header_size", 13.0), pt("footer_size", 13.0));
-    let row_ht = (tpl_param(tpl, "row_height", 30.0, 18.0, 90.0) * 0.75).clamp(12.0, 90.0);
+    let row_min = tpl_row_min_px(tpl, 30.0) * 0.75;
+    let lh = tpl_param(tpl, "line_height", 1.5, 1.0, 3.0);
+    let (pad_x, pad_y) = (tpl_pad_x(tpl), tpl_pad_y(tpl));
+    let total_w: f64 = widths.iter().sum();
     let ncols = cols.len().max(1);
     let last = col_letter(ncols - 1);
     let mut sh = String::from(
@@ -955,26 +1216,36 @@ pub(crate) fn build_generic_xlsx(raw: &HashMap<String, Vec<Value>>,
                              i + 1, i + 1, w.max(2.0)));
     }
     sh.push_str("</cols><sheetData>");
-    sh.push_str(&format!("<row r=\"1\" ht=\"{:.1}\" customHeight=\"1\">{}</row>",
-                         title_fs * 1.6, xlsx_cell("A1", 1, &s(tpl, "title"))));
+    let title_ht = xlsx_row_ht(&[(s(tpl, "title"), total_w)], title_fs, lh, pad_x, pad_y,
+                               title_fs * 1.6);
+    sh.push_str(&format!("<row r=\"1\" ht=\"{title_ht:.1}\" customHeight=\"1\">{}</row>",
+                         xlsx_cell("A1", 1, &s(tpl, "title"))));
     let info_text = infos.iter().map(|inf| format!("{}：{}", s(inf, "label"),
         info_val(raw, &obj, &s(inf, "field"), Some(inf))))
         .collect::<Vec<_>>().join("   ");
-    sh.push_str(&format!("<row r=\"2\" ht=\"20\" customHeight=\"1\">{}</row>",
+    let info_ht = xlsx_row_ht(&[(info_text.clone(), total_w)], info_fs, lh, pad_x, pad_y, 20.0);
+    sh.push_str(&format!("<row r=\"2\" ht=\"{info_ht:.1}\" customHeight=\"1\">{}</row>",
                          xlsx_cell("A2", 2, &info_text)));
-    sh.push_str("<row r=\"3\" ht=\"24\" customHeight=\"1\">");
+    let head_cells: Vec<(String, f64)> = cols.iter().enumerate()
+        .map(|(i, c)| (s(c, "header"), widths.get(i).copied().unwrap_or(12.0))).collect();
+    let head_ht = xlsx_row_ht(&head_cells, head_fs, lh, pad_x, pad_y, 24.0);
+    sh.push_str(&format!("<row r=\"3\" ht=\"{head_ht:.1}\" customHeight=\"1\">"));
     for (i, c) in cols.iter().enumerate() {
         sh.push_str(&xlsx_cell(&format!("{}3", col_letter(i)), 3, &s(c, "header")));
     }
     sh.push_str("</row>");
     let mut rn = 4usize;
     for (i, r) in rows_data.iter().enumerate() {
-        sh.push_str(&format!("<row r=\"{rn}\" ht=\"{row_ht}\" customHeight=\"1\">"));
+        let texts: Vec<String> = cols.iter()
+            .map(|c| field_val(raw, r, &s(c, "field"), i, Some(c))).collect();
+        let cells: Vec<(String, f64)> = texts.iter().enumerate()
+            .map(|(ci, v)| (v.clone(), widths.get(ci).copied().unwrap_or(12.0))).collect();
+        let ht = xlsx_row_ht(&cells, fs, lh, pad_x, pad_y, row_min);
+        sh.push_str(&format!("<row r=\"{rn}\" ht=\"{ht:.1}\" customHeight=\"1\">"));
         for (ci, c) in cols.iter().enumerate() {
             let field = s(c, "field");
             let style = if ["item_name", "name"].contains(&field.as_str()) { 5 } else { 4 };
-            sh.push_str(&xlsx_cell(&format!("{}{rn}", col_letter(ci)), style,
-                                   &field_val(raw, r, &field, i, Some(c))));
+            sh.push_str(&xlsx_cell(&format!("{}{rn}", col_letter(ci)), style, &texts[ci]));
         }
         sh.push_str("</row>");
         rn += 1;
@@ -986,10 +1257,14 @@ pub(crate) fn build_generic_xlsx(raw: &HashMap<String, Vec<Value>>,
             xlsx_cell(&format!("{}{rn}", col_letter(ncols / 2)), 6, "制表：")));
         rn += 1;
     }
-    sh.push_str(&format!("<row r=\"{rn}\" ht=\"20\" customHeight=\"1\">{}{}</row>",
-        xlsx_cell(&format!("A{rn}"), 7, &s(tpl, "company")),
-        xlsx_cell(&format!("{}{rn}", col_letter(ncols / 2)), 7,
-                  &format!("表单编号：{}", s(tpl, "form_no")))));
+    let foot_cells = [
+        (s(tpl, "company"), widths[..ncols / 2].iter().sum()),
+        (format!("表单编号：{}", s(tpl, "form_no")), widths[ncols / 2..].iter().sum()),
+    ];
+    let foot_ht = xlsx_row_ht(&foot_cells, foot_fs, lh, pad_x, pad_y, 20.0);
+    sh.push_str(&format!("<row r=\"{rn}\" ht=\"{foot_ht:.1}\" customHeight=\"1\">{}{}</row>",
+        xlsx_cell(&format!("A{rn}"), 7, &foot_cells[0].0),
+        xlsx_cell(&format!("{}{rn}", col_letter(ncols / 2)), 7, &foot_cells[1].0)));
     sh.push_str("</sheetData>");
     sh.push_str(&format!(
         "<mergeCells count=\"2\"><mergeCell ref=\"A1:{last}1\"/><mergeCell ref=\"A2:{last}2\"/></mergeCells>"));
@@ -1021,11 +1296,21 @@ pub(crate) fn build_generic_xlsx(raw: &HashMap<String, Vec<Value>>,
     let workbook = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>";
     xlsx_package(&sh, &styles, workbook)
 }
-/// 工单/库存单据导出 PDF：页面/边距/列宽/字号/行高/格内距/字高照模板。
+/// 工单/库存单据导出 PDF（样张）：模板页用第一张单据核对版式。
 pub(crate) fn build_generic_pdf(raw: &HashMap<String, Vec<Value>>,
                                 tpl: &Value) -> Vec<u8> {
     let kind = s(tpl, "kind");
     let (obj, rows_data) = generic_sample(raw, &kind);
+    build_generic_pdf_obj(raw, tpl, &obj, &rows_data)
+}
+/// 工单/库存单据导出 PDF（选中实际单据）：页面/边距/列宽/字号/行高最小高/
+/// 格内距/字高照模板，长文本增高、分页重复表头、页脚在内容区内不裁切。
+pub(crate) fn build_generic_pdf_obj(raw: &HashMap<String, Vec<Value>>,
+                                    tpl: &Value, obj: &Value,
+                                    rows_data: &[Value]) -> Vec<u8> {
+    let kind = s(tpl, "kind");
+    let obj = obj.clone();
+    let rows_data: Vec<Value> = rows_data.to_vec();
     let geom = page_geom(tpl);
     let font = find_pdf_font();
     let f = font.as_ref();
@@ -1035,17 +1320,19 @@ pub(crate) fn build_generic_pdf(raw: &HashMap<String, Vec<Value>>,
         pt("header_size", 13.0), pt("footer_size", 13.0));
     let mut pages = vec![geom.new_page()];
     let mut y = geom.top;
-    {
+    for line in wrap_text(f, &s(tpl, "title"), geom.content_w(), title_fs) {
+        y = pdf_ensure(&mut pages, &geom, y, title_fs * 1.6);
         let page = pages.last_mut().unwrap();
         pdf_text_center(page, f, (geom.left + geom.right) / 2.0,
-                        y + title_fs, title_fs, true, &s(tpl, "title"));
+                        y + title_fs, title_fs, true, &line);
+        y += title_fs * 1.6;
     }
-    y += title_fs * 1.6;
     let infos = tpl.get("infos").and_then(|c| c.as_array()).cloned().unwrap_or_default();
     let info_text = infos.iter().map(|inf| format!("{}：{}", s(inf, "label"),
         info_val(raw, &obj, &s(inf, "field"), Some(inf))))
         .collect::<Vec<_>>().join("    ");
     for line in wrap_text(f, &info_text, geom.content_w(), info_fs) {
+        y = pdf_ensure(&mut pages, &geom, y, info_fs * 1.5);
         let page = pages.last_mut().unwrap();
         pdf_text(page, geom.left, y + info_fs, info_fs, false, &line);
         y += info_fs * 1.5;
@@ -1060,32 +1347,23 @@ pub(crate) fn build_generic_pdf(raw: &HashMap<String, Vec<Value>>,
             (field_val(raw, r, &field, i, Some(c)),
              !["item_name", "name"].contains(&field.as_str()))
         }).collect()).collect();
-    let row_min = (tpl_param(tpl, "row_height", 30.0, 18.0, 90.0) * 0.75).clamp(12.0, 90.0);
-    // 表头字号与正文不同时 pdf_table 用同一 size：以正文为准，表头加粗；
-    // head_fs 通过表头行高下限体现（字号差在 Excel/预览里完整生效）。
-    let _ = head_fs;
-    y = pdf_table_pad(&mut pages, &geom, f, y, &col_ws, Some(&heads), &rows,
-                      fs, row_min, true,
-                      tpl_param(tpl, "pad_x", 6.0, 0.0, 24.0) * 0.75,
-                      tpl_param(tpl, "pad_y", 4.0, 0.0, 20.0) * 0.75,
+    let row_min = tpl_row_min_px(tpl, 30.0) * 0.75;
+    y = pdf_table_pad_h(&mut pages, &geom, f, y, &col_ws, Some(&heads), &rows,
+                      fs, head_fs, row_min, true,
+                      tpl_pad_x(tpl) * 0.75,
+                      tpl_pad_y(tpl) * 0.75,
                       tpl_param(tpl, "line_height", 1.5, 1.0, 3.0));
     if tpl.get("show_sign").and_then(|x| x.as_bool()).unwrap_or(true) {
-        if y + 30.0 > geom.bottom {
-            pages.push(geom.new_page());
-            y = geom.top;
-        }
+        y = pdf_ensure(&mut pages, &geom, y, 32.0);
         let page = pages.last_mut().unwrap();
         pdf_text(page, geom.left + 40.0, y + 20.0, fs, false,
                  if kind == "workorder" { "生产确认：" } else { "仓库确认：" });
         pdf_text(page, geom.left + geom.content_w() / 2.0, y + 20.0, fs, false, "制表：");
         y += 32.0;
     }
-    let foot_y = (geom.bottom - 4.0).max(y + foot_fs + 4.0);
-    let page = pages.last_mut().unwrap();
-    pdf_text(page, geom.left, foot_y, foot_fs, false, &s(tpl, "company"));
-    pdf_text_right(page, f, geom.right, foot_y, foot_fs, false,
-                   &format!("表单编号：{}", s(tpl, "form_no")));
-    pdf_serialize(&pages, f, None)
+    pdf_footer(&mut pages, &geom, f, y, foot_fs, &s(tpl, "company"),
+               &format!("表单编号：{}", s(tpl, "form_no")));
+    pdf_serialize(&pages, f, &[])
 }
 
 // ---------- CSV（Go encoding/csv 口径：引号/逗号/换行转义） ----------
@@ -1975,15 +2253,18 @@ enum PdfOp {
     Text { x: f64, y: f64, size: f64, bold: bool, text: String },
     Line { x1: f64, y1: f64, x2: f64, y2: f64, w: f64 },
     Rect { x: f64, y: f64, w: f64, h: f64, fill: Option<(f64, f64, f64)> },
-    /// 单张嵌入图（BOM logo，/Im1），x/y 为左上角（页面坐标 y 向下），w/h 为 pt。
-    Image { x: f64, y: f64, w: f64, h: f64 },
+    /// 嵌入图（BOM logo/签名，idx 对应 pdf_serialize 的 images 下标，
+    /// 资源名 /Im{idx+1}），x/y 为左上角（页面坐标 y 向下），w/h 为 pt。
+    Image { x: f64, y: f64, w: f64, h: f64, idx: usize },
 }
 /// 解码后的 RGB 图 + 可选 alpha（SMask），供 PDF Image XObject。
-struct PdfImage {
-    w: u32,
-    h: u32,
-    rgb: Vec<u8>,
+pub(crate) struct PdfImage {
+    pub(crate) w: u32,
+    pub(crate) h: u32,
+    pub(crate) rgb: Vec<u8>,
     alpha: Option<Vec<u8>>,
+    /// JPEG 签名直嵌（DCTDecode）：(原始字节, 色彩空间名)，rgb 为空。
+    jpeg: Option<(Vec<u8>, &'static str)>,
 }
 #[derive(Clone)]
 struct PdfPage {
@@ -2067,71 +2348,141 @@ fn pdf_text_right(page: &mut PdfPage, font: Option<&PdfFont>, rx: f64, y: f64,
 /// 表格行绘制（含换行/分页/表头重复），返回结束 y。cells: (文字, 居中)
 /// pad_x/pad_y 为 pt（模板 px×0.75），lh 为字高倍数：格内距与字高
 /// 设置在 PDF 里真实生效（文字内缩、行高随之变化）。
+/// 行高模板值作最小高，长文本自动增高；单行高过整页时按行拆段跨页，
+/// 每段重复表头，文字不截断、不溢出页边（v0.10.0）。
 #[allow(clippy::too_many_arguments)]
 fn pdf_table_pad(pages: &mut Vec<PdfPage>, geom: &PageGeom, font: Option<&PdfFont>,
-             mut y: f64, col_ws: &[f64], header: Option<&[String]>,
+             y: f64, col_ws: &[f64], header: Option<&[String]>,
              rows: &[Vec<(String, bool)>], size: f64, row_min_h: f64,
              header_fill: bool, pad_x: f64, pad_y: f64, lh_mult: f64) -> f64 {
-    let draw_row = |page: &mut PdfPage, y: f64, cells: &[(String, bool)],
-                    h: f64, bold: bool, fill: bool| {
+    pdf_table_pad_h(pages, geom, font, y, col_ws, header, rows, size, size,
+                    row_min_h, header_fill, pad_x, pad_y, lh_mult)
+}
+#[allow(clippy::too_many_arguments)]
+fn pdf_table_pad_h(pages: &mut Vec<PdfPage>, geom: &PageGeom, font: Option<&PdfFont>,
+             mut y: f64, col_ws: &[f64], header: Option<&[String]>,
+             rows: &[Vec<(String, bool)>], size: f64, header_size: f64,
+             row_min_h: f64, header_fill: bool, pad_x: f64, pad_y: f64,
+             lh_mult: f64) -> f64 {
+    let wrap_cells = |cells: &[(String, bool)], fs: f64| -> Vec<(Vec<String>, bool)> {
+        cells.iter().enumerate().map(|(i, (text, center))| {
+            (wrap_text(font, text,
+                       (col_ws.get(i).copied().unwrap_or(50.0) - pad_x * 2.0).max(8.0),
+                       fs),
+             *center)
+        }).collect()
+    };
+    let lines_h = |n: usize, fs: f64, min_h: f64| -> f64 {
+        (n as f64 * fs * lh_mult + pad_y * 2.0).max(min_h)
+    };
+    let draw_lines = |page: &mut PdfPage, y: f64,
+                      cells: &[(Vec<String>, bool)], h: f64, fs: f64,
+                      bold: bool, fill: bool| {
         let mut x = geom.left;
-        for (i, (text, center)) in cells.iter().enumerate() {
+        for (i, (lines, center)) in cells.iter().enumerate() {
             let w = col_ws.get(i).copied().unwrap_or(50.0);
             page.ops.push(PdfOp::Rect {
                 x, y, w, h,
                 fill: if fill { Some((0.949, 0.957, 0.969)) } else { None },
             });
-            let lines = wrap_text(font, text, (w - pad_x * 2.0).max(8.0), size);
-            let lh = size * lh_mult;
-            let start_y = y + (h - lines.len() as f64 * lh) / 2.0 + size;
+            let lh = fs * lh_mult;
+            let start_y = y + (h - lines.len() as f64 * lh) / 2.0 + fs;
             for (li, line) in lines.iter().enumerate() {
                 let ly = start_y + li as f64 * lh;
                 if *center {
-                    pdf_text_center(page, font, x + w / 2.0, ly, size, bold, line);
+                    pdf_text_center(page, font, x + w / 2.0, ly, fs, bold, line);
                 } else {
-                    pdf_text(page, x + pad_x, ly, size, bold, line);
+                    pdf_text(page, x + pad_x, ly, fs, bold, line);
                 }
             }
             x += w;
         }
     };
-    let row_h = |cells: &[(String, bool)]| -> f64 {
-        let lines = cells.iter().enumerate().map(|(i, (t, _))| {
-            wrap_text(font, t,
-                (col_ws.get(i).copied().unwrap_or(50.0) - pad_x * 2.0).max(8.0),
-                size).len()
-        }).max().unwrap_or(1);
-        (lines as f64 * size * lh_mult + pad_y * 2.0).max(row_min_h)
-            .min((geom.bottom - geom.top).max(40.0))
+    let header_wrapped: Option<Vec<(Vec<String>, bool)>> = header.map(|hs| {
+        wrap_cells(&hs.iter().map(|h| (h.clone(), true)).collect::<Vec<_>>(),
+                   header_size)
+    });
+    let header_h = header_wrapped.as_ref().map(|c| {
+        lines_h(c.iter().map(|(l, _)| l.len()).max().unwrap_or(1),
+                header_size, 24.0)
+    }).unwrap_or(0.0);
+    let draw_header = |pages: &mut Vec<PdfPage>, y: f64| {
+        if let Some(hc) = &header_wrapped {
+            let page = pages.last_mut().unwrap();
+            draw_lines(page, y, hc, header_h, header_size, true, header_fill);
+        }
     };
-    let header_cells: Option<Vec<(String, bool)>> = header
-        .map(|hs| hs.iter().map(|h| (h.clone(), true)).collect());
-    let header_h = header_cells.as_ref().map(|c| row_h(c).max(24.0)).unwrap_or(0.0);
-    if let Some(hc) = &header_cells {
-        if y + header_h > geom.bottom {
+    if header_wrapped.is_some() {
+        if y + header_h > geom.bottom && y > geom.top {
             pages.push(geom.new_page());
             y = geom.top;
         }
-        let page = pages.last_mut().unwrap();
-        draw_row(page, y, hc, header_h, true, header_fill);
+        draw_header(pages, y);
         y += header_h;
     }
+    // 整页可用高（扣表头）决定单段最多行数
+    let page_avail = (geom.bottom - geom.top - header_h).max(40.0);
+    let max_lines = (((page_avail - pad_y * 2.0) / (size * lh_mult)).floor() as usize)
+        .max(1);
     for row in rows {
-        let h = row_h(row);
-        if y + h > geom.bottom && y > geom.top {
-            pages.push(geom.new_page());
-            y = geom.top;
-            if let Some(hc) = &header_cells {
-                let page = pages.last_mut().unwrap();
-                draw_row(page, y, hc, header_h, true, header_fill);
+        let wrapped = wrap_cells(row, size);
+        let total_lines = wrapped.iter().map(|(l, _)| l.len()).max().unwrap_or(1);
+        let mut offset = 0usize;
+        loop {
+            let chunk_lines = (total_lines - offset).min(max_lines);
+            let h = if offset == 0 && total_lines <= max_lines {
+                lines_h(total_lines, size, row_min_h)
+            } else {
+                lines_h(chunk_lines, size, 0.0)
+            };
+            if y + h > geom.bottom && y > geom.top + header_h {
+                pages.push(geom.new_page());
+                y = geom.top;
+                draw_header(pages, y);
                 y += header_h;
             }
+            let chunk: Vec<(Vec<String>, bool)> = wrapped.iter().map(|(lines, c)| {
+                let seg: Vec<String> = lines.iter().skip(offset)
+                    .take(chunk_lines).cloned().collect();
+                (if seg.is_empty() { vec![String::new()] } else { seg }, *c)
+            }).collect();
+            let page = pages.last_mut().unwrap();
+            draw_lines(page, y, &chunk, h, size, false, false);
+            y += h;
+            offset += chunk_lines;
+            if offset >= total_lines {
+                break;
+            }
         }
-        let page = pages.last_mut().unwrap();
-        draw_row(page, y, row, h, false, false);
-        y += h;
     }
     y
+}
+/// PDF 分页守卫：need 高放不下就换页，返回新 y（页脚/签名不落边距被裁）。
+fn pdf_ensure(pages: &mut Vec<PdfPage>, geom: &PageGeom, y: f64, need: f64) -> f64 {
+    if y + need > geom.bottom && y > geom.top {
+        pages.push(geom.new_page());
+        geom.top
+    } else {
+        y
+    }
+}
+/// PDF 页脚（公司左、表单编号右）：贴内容区底边内侧绘制，
+/// 下边距为 0 时也不落到纸边被裁；内容占满时先换页。
+fn pdf_footer(pages: &mut Vec<PdfPage>, geom: &PageGeom, font: Option<&PdfFont>,
+              y: f64, size: f64, left: &str, right: &str) {
+    let y = pdf_ensure(pages, geom, y, size + 10.0);
+    let foot_y = (geom.bottom - 4.0).max(y + size + 4.0)
+        .min(geom.h - 6.0);
+    // 长公司名换行左对齐、表单编号右对齐同基线（右文优先不重叠时）
+    let page = pages.last_mut().unwrap();
+    let right_w = text_width(font, right, size);
+    let left_lines = wrap_text(font, left,
+                               (geom.content_w() - right_w - 12.0).max(40.0), size);
+    for (i, line) in left_lines.iter().enumerate() {
+        pdf_text(page, geom.left, foot_y - (left_lines.len() - 1 - i) as f64 * size * 1.3,
+                 size, false, line);
+    }
+    pdf_text_right(page, font, geom.right, foot_y, size, false, right);
 }
 // ---------- zlib/deflate（自写，零依赖）：压缩字体/图片流，解 PNG IDAT ----------
 fn adler32(data: &[u8]) -> u32 {
@@ -2434,7 +2785,7 @@ fn zlib_decompress(data: &[u8]) -> Option<Vec<u8>> {
 }
 /// PNG 解码（8/16 位、灰/灰A/RGB/RGBA/调色板、非隔行）-> RGB + 可选 alpha。
 /// 不支持的格式返回 None，调用方回退文字抬头，绝不让导出失败。
-fn decode_png(bytes: &[u8]) -> Option<PdfImage> {
+pub(crate) fn decode_png(bytes: &[u8]) -> Option<PdfImage> {
     if bytes.len() < 8 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
         return None;
     }
@@ -2533,7 +2884,672 @@ fn decode_png(bytes: &[u8]) -> Option<PdfImage> {
             has_alpha = true;
         }
     }
-    Some(PdfImage { w, h, rgb, alpha: if has_alpha { Some(alpha) } else { None } })
+    Some(PdfImage { w, h, rgb, alpha: if has_alpha { Some(alpha) } else { None }, jpeg: None })
+}
+// ---------- 签名图片（v0.10.0：预览/Excel/PDF 三处一致） ----------
+// people.signature 为 data URI（SVG/PNG/JPG）。预览 GPUI 直接显示原图；
+// Excel 嵌 PNG/JPEG media，PDF 嵌 Image XObject（JPEG 直嵌 DCTDecode）。
+// SVG 签名（种子 7 人均为路径 SVG）自写路径栅格化转 PNG/RGBA，
+// 填充色取 class 样式/fill 属性，fill-rule evenodd/nonzero 都支持。
+pub(crate) struct SigImage {
+    pub(crate) data: Vec<u8>,       // Excel media 字节（PNG/JPEG）
+    pub(crate) ext: &'static str,   // "png" / "jpeg"
+    pub(crate) w: u32,
+    pub(crate) h: u32,
+    pub(crate) pdf: PdfImage,
+}
+/// 签名显示尺寸（pt）：高 25.5pt（预览 34px）、宽封顶 112.5pt（预览 150px），
+/// Excel/PDF 与预览同尺寸。
+pub(crate) fn sig_display_pt(w: u32, h: u32) -> (f64, f64) {
+    let aspect = w.max(1) as f64 / h.max(1) as f64;
+    let mut sh = 25.5;
+    let mut sw = sh * aspect;
+    if sw > 112.5 {
+        sw = 112.5;
+        sh = sw / aspect;
+    }
+    (sw, sh)
+}
+fn b64_decode(b64: &str) -> Option<Vec<u8>> {
+    let mut vals: Vec<u8> = Vec::new();
+    for ch in b64.bytes() {
+        let v = match ch {
+            b'A'..=b'Z' => ch - b'A',
+            b'a'..=b'z' => ch - b'a' + 26,
+            b'0'..=b'9' => ch - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            b'\n' | b'\r' | b' ' => continue,
+            _ => return None,
+        };
+        vals.push(v);
+    }
+    let mut out: Vec<u8> = Vec::new();
+    for chunk in vals.chunks(4) {
+        if chunk.len() < 2 {
+            return None;
+        }
+        let n = chunk.iter().fold(0u32, |a, v| (a << 6) | *v as u32)
+            << (6 * (4 - chunk.len()));
+        out.push((n >> 16) as u8);
+        if chunk.len() > 2 {
+            out.push((n >> 8) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push(n as u8);
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+fn jpeg_dims(bytes: &[u8]) -> Option<(u32, u32, &'static str)> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut pos = 2usize;
+    while pos + 4 <= bytes.len() {
+        if bytes[pos] != 0xFF {
+            return None;
+        }
+        let marker = bytes[pos + 1];
+        if (0xC0..=0xCF).contains(&marker) && ![0xC4, 0xC8, 0xCC].contains(&marker) {
+            let h = be16(bytes, pos + 5)? as u32;
+            let w = be16(bytes, pos + 7)? as u32;
+            let comps = *bytes.get(pos + 9)?;
+            let cs = match comps {
+                1 => "DeviceGray",
+                4 => "DeviceCMYK",
+                _ => "DeviceRGB",
+            };
+            return Some((w, h, cs));
+        }
+        let len = be16(bytes, pos + 2)? as usize;
+        if len < 2 {
+            return None;
+        }
+        pos += 2 + len;
+    }
+    None
+}
+fn encode_png_rgba(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
+    let chunk = |tag: &[u8; 4], data: &[u8]| -> Vec<u8> {
+        let mut out = (data.len() as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(tag);
+        out.extend_from_slice(data);
+        let mut crc_data = tag.to_vec();
+        crc_data.extend_from_slice(data);
+        out.extend_from_slice(&crc32(&crc_data).to_be_bytes());
+        out
+    };
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    let stride = w as usize * 4;
+    let mut raw = Vec::with_capacity((stride + 1) * h as usize);
+    for y in 0..h as usize {
+        raw.push(0);
+        raw.extend_from_slice(&rgba[y * stride..(y + 1) * stride]);
+    }
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.extend_from_slice(&chunk(b"IHDR", &ihdr));
+    png.extend_from_slice(&chunk(b"IDAT", &zlib_compress(&raw)));
+    png.extend_from_slice(&chunk(b"IEND", &[]));
+    png
+}
+type Mat = [f64; 6]; // a b c d e f: x'=a*x+c*y+e, y'=b*x+d*y+f
+fn mat_mul(m: Mat, n: Mat) -> Mat {
+    [m[0] * n[0] + m[2] * n[1], m[1] * n[0] + m[3] * n[1],
+     m[0] * n[2] + m[2] * n[3], m[1] * n[2] + m[3] * n[3],
+     m[0] * n[4] + m[2] * n[5] + m[4], m[1] * n[4] + m[3] * n[5] + m[5]]
+}
+fn mat_pt(m: Mat, x: f64, y: f64) -> (f64, f64) {
+    (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
+}
+fn parse_svg_transform(s: &str) -> Mat {
+    let mut out: Mat = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let mut rest = s;
+    while let Some(open) = rest.find('(') {
+        let name = rest[..open].trim().rsplit(|c: char| c.is_whitespace() || c == ')')
+            .next().unwrap_or("");
+        let Some(close) = rest[open..].find(')') else { break };
+        let nums: Vec<f64> = rest[open + 1..open + close]
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|x| !x.is_empty())
+            .filter_map(|x| x.parse().ok()).collect();
+        let m: Mat = match (name, nums.len()) {
+            ("matrix", 6) => [nums[0], nums[1], nums[2], nums[3], nums[4], nums[5]],
+            ("translate", 1) => [1.0, 0.0, 0.0, 1.0, nums[0], 0.0],
+            ("translate", 2) => [1.0, 0.0, 0.0, 1.0, nums[0], nums[1]],
+            ("scale", 1) => [nums[0], 0.0, 0.0, nums[0], 0.0, 0.0],
+            ("scale", 2) => [nums[0], 0.0, 0.0, nums[1], 0.0, 0.0],
+            ("rotate", 1) => {
+                let r = nums[0].to_radians();
+                [r.cos(), r.sin(), -r.sin(), r.cos(), 0.0, 0.0]
+            }
+            _ => [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        };
+        out = mat_mul(out, m);
+        rest = &rest[open + close + 1..];
+    }
+    out
+}
+fn svg_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    for quote in ['"', '\''] {
+        let pat = format!("{name}={quote}");
+        if let Some(pos) = tag.find(&pat) {
+            // 属性名前须是空白，避免 d 误匹配 id 等
+            if pos == 0 || tag.as_bytes()[pos - 1].is_ascii_whitespace() {
+                let start = pos + pat.len();
+                if let Some(end) = tag[start..].find(quote) {
+                    return Some(&tag[start..start + end]);
+                }
+            }
+        }
+    }
+    None
+}
+fn parse_svg_color(v: &str) -> Option<Option<(u8, u8, u8)>> {
+    let v = v.trim().to_lowercase();
+    if v == "none" || v == "transparent" {
+        return Some(None);
+    }
+    if v == "white" || v == "#fff" || v == "#ffffff" {
+        return Some(Some((255, 255, 255)));
+    }
+    if v == "black" || v == "#000" || v == "#000000" {
+        return Some(Some((0, 0, 0)));
+    }
+    if let Some(hex) = v.strip_prefix('#') {
+        if hex.len() == 6 {
+            let n = u32::from_str_radix(hex, 16).ok()?;
+            return Some(Some(((n >> 16) as u8, (n >> 8) as u8, n as u8)));
+        }
+        if hex.len() == 3 {
+            let n = u32::from_str_radix(hex, 16).ok()?;
+            let (r, g, b) = ((n >> 8) & 15, (n >> 4) & 15, n & 15);
+            return Some(Some(((r * 17) as u8, (g * 17) as u8, (b * 17) as u8)));
+        }
+    }
+    None
+}
+/// SVG 路径 -> 多边形子路径（曲线展平），坐标已应用 transform。
+fn svg_path_polys(d: &str, mat: Mat) -> Vec<Vec<(f64, f64)>> {
+    // 词法：命令字母与数字
+    #[derive(Clone, Copy)]
+    enum Tok { Cmd(char), Num(f64) }
+    let mut toks: Vec<Tok> = Vec::new();
+    let bytes = d.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let c = bytes[i] as char;
+        if c.is_ascii_alphabetic() {
+            toks.push(Tok::Cmd(c));
+            i += 1;
+        } else if c.is_ascii_digit() || c == '.' || c == '-' || c == '+' {
+            let start = i;
+            if c == '-' || c == '+' { i += 1; }
+            let mut seen_dot = false;
+            let mut seen_exp = false;
+            while i < bytes.len() {
+                let ch = bytes[i] as char;
+                if ch.is_ascii_digit() {
+                    i += 1;
+                } else if ch == '.' && !seen_dot && !seen_exp {
+                    seen_dot = true;
+                    i += 1;
+                } else if (ch == 'e' || ch == 'E') && !seen_exp && i > start {
+                    seen_exp = true;
+                    i += 1;
+                    if i < bytes.len() && (bytes[i] == b'-' || bytes[i] == b'+') {
+                        i += 1;
+                    }
+                } else {
+                    break;
+                }
+            }
+            if let Ok(n) = d[start..i].parse::<f64>() {
+                toks.push(Tok::Num(n));
+            }
+        } else {
+            i += 1;
+        }
+    }
+    let mut polys: Vec<Vec<(f64, f64)>> = Vec::new();
+    let mut cur_poly: Vec<(f64, f64)> = Vec::new();
+    let (mut cx, mut cy) = (0.0f64, 0.0f64); // 当前点
+    let (mut sx, mut sy) = (0.0f64, 0.0f64); // 子路径起点
+    let (mut pcx, mut pcy) = (0.0f64, 0.0f64); // 上一控制点
+    let mut prev_cmd = ' ';
+    let mut cmd = ' ';
+    let mut idx = 0usize;
+    let push_pt = |poly: &mut Vec<(f64, f64)>, x: f64, y: f64| {
+        let p = mat_pt(mat, x, y);
+        if poly.last().map(|q| (q.0 - p.0).abs() > 1e-9 || (q.1 - p.1).abs() > 1e-9)
+            .unwrap_or(true) {
+            poly.push(p);
+        }
+    };
+    while idx < toks.len() {
+        if let Tok::Cmd(c) = toks[idx] {
+            cmd = c;
+            idx += 1;
+            if cmd == 'Z' || cmd == 'z' {
+                if cur_poly.len() > 2 {
+                    polys.push(std::mem::take(&mut cur_poly));
+                } else {
+                    cur_poly.clear();
+                }
+                cx = sx;
+                cy = sy;
+                prev_cmd = cmd;
+                continue;
+            }
+        }
+        // 取一组参数
+        let rel = cmd.is_ascii_lowercase();
+        let up = cmd.to_ascii_uppercase();
+        let need = match up {
+            'M' | 'L' | 'T' => 2,
+            'H' | 'V' => 1,
+            'C' => 6,
+            'S' | 'Q' => 4,
+            'A' => 7,
+            _ => 0,
+        };
+        if need == 0 || idx + need > toks.len() {
+            break;
+        }
+        let mut args = [0.0f64; 7];
+        let mut ok = true;
+        for (k, a) in args.iter_mut().enumerate().take(need) {
+            match toks[idx + k] {
+                Tok::Num(n) => *a = n,
+                Tok::Cmd(_) => { ok = false; break; }
+            }
+        }
+        if !ok {
+            break;
+        }
+        idx += need;
+        let abs = |x: f64, y: f64, cx: f64, cy: f64| {
+            if rel { (cx + x, cy + y) } else { (x, y) }
+        };
+        match up {
+            'M' => {
+                if cur_poly.len() > 2 {
+                    polys.push(std::mem::take(&mut cur_poly));
+                } else {
+                    cur_poly.clear();
+                }
+                let (x, y) = abs(args[0], args[1], cx, cy);
+                cx = x; cy = y; sx = x; sy = y;
+                push_pt(&mut cur_poly, x, y);
+                // 后续坐标对按 L 处理
+                cmd = if rel { 'l' } else { 'L' };
+            }
+            'L' => {
+                let (x, y) = abs(args[0], args[1], cx, cy);
+                push_pt(&mut cur_poly, x, y);
+                cx = x; cy = y;
+            }
+            'H' => {
+                let x = if rel { cx + args[0] } else { args[0] };
+                push_pt(&mut cur_poly, x, cy);
+                cx = x;
+            }
+            'V' => {
+                let y = if rel { cy + args[0] } else { args[0] };
+                push_pt(&mut cur_poly, cx, y);
+                cy = y;
+            }
+            'C' | 'S' => {
+                let (c1x, c1y) = if up == 'C' {
+                    abs(args[0], args[1], cx, cy)
+                } else if prev_cmd.to_ascii_uppercase() == 'C'
+                    || prev_cmd.to_ascii_uppercase() == 'S' {
+                    (2.0 * cx - pcx, 2.0 * cy - pcy)
+                } else {
+                    (cx, cy)
+                };
+                let (c2x, c2y, x, y) = if up == 'C' {
+                    let (a, b) = abs(args[2], args[3], cx, cy);
+                    let (e, f) = abs(args[4], args[5], cx, cy);
+                    (a, b, e, f)
+                } else {
+                    let (a, b) = abs(args[0], args[1], cx, cy);
+                    let (e, f) = abs(args[2], args[3], cx, cy);
+                    (a, b, e, f)
+                };
+                for step in 1..=24 {
+                    let t = step as f64 / 24.0;
+                    let u = 1.0 - t;
+                    let px = u * u * u * cx + 3.0 * u * u * t * c1x
+                        + 3.0 * u * t * t * c2x + t * t * t * x;
+                    let py = u * u * u * cy + 3.0 * u * u * t * c1y
+                        + 3.0 * u * t * t * c2y + t * t * t * y;
+                    push_pt(&mut cur_poly, px, py);
+                }
+                pcx = c2x; pcy = c2y;
+                cx = x; cy = y;
+            }
+            'Q' | 'T' => {
+                let (qx, qy, x, y) = if up == 'Q' {
+                    let (a, b) = abs(args[0], args[1], cx, cy);
+                    let (e, f) = abs(args[2], args[3], cx, cy);
+                    (a, b, e, f)
+                } else {
+                    let (e, f) = abs(args[0], args[1], cx, cy);
+                    let (a, b) = if prev_cmd.to_ascii_uppercase() == 'Q'
+                        || prev_cmd.to_ascii_uppercase() == 'T' {
+                        (2.0 * cx - pcx, 2.0 * cy - pcy)
+                    } else {
+                        (cx, cy)
+                    };
+                    (a, b, e, f)
+                };
+                for step in 1..=16 {
+                    let t = step as f64 / 16.0;
+                    let u = 1.0 - t;
+                    push_pt(&mut cur_poly,
+                            u * u * cx + 2.0 * u * t * qx + t * t * x,
+                            u * u * cy + 2.0 * u * t * qy + t * t * y);
+                }
+                pcx = qx; pcy = qy;
+                cx = x; cy = y;
+            }
+            'A' => {
+                // 椭圆弧端点参数化 -> 中心参数化展平（忽略旋转的近似足够签名用）
+                let (x, y) = abs(args[5], args[6], cx, cy);
+                let (rx, ry) = (args[0].abs().max(0.01), args[1].abs().max(0.01));
+                let large = args[3] != 0.0;
+                let sweep = args[4] != 0.0;
+                let (dx, dy) = ((cx - x) / 2.0, (cy - y) / 2.0);
+                let lam = dx * dx / (rx * rx) + dy * dy / (ry * ry);
+                let (rx, ry) = if lam > 1.0 {
+                    (rx * lam.sqrt(), ry * lam.sqrt())
+                } else { (rx, ry) };
+                let num = (rx * rx * ry * ry - rx * rx * dy * dy
+                    - ry * ry * dx * dx).max(0.0);
+                let den = rx * rx * dy * dy + ry * ry * dx * dx;
+                let co = if den > 0.0 { (num / den).sqrt() } else { 0.0 };
+                let sign = if large == sweep { -1.0 } else { 1.0 };
+                let ccx = sign * co * rx * dy / ry + (cx + x) / 2.0;
+                let ccy = -sign * co * ry * dx / rx + (cy + y) / 2.0;
+                let a1 = ((cy - ccy) / ry).atan2((cx - ccx) / rx);
+                let a2 = ((y - ccy) / ry).atan2((x - ccx) / rx);
+                let mut da = a2 - a1;
+                if sweep && da < 0.0 { da += std::f64::consts::TAU; }
+                if !sweep && da > 0.0 { da -= std::f64::consts::TAU; }
+                for step in 1..=24 {
+                    let a = a1 + da * step as f64 / 24.0;
+                    push_pt(&mut cur_poly, ccx + rx * a.cos(), ccy + ry * a.sin());
+                }
+                cx = x; cy = y;
+            }
+            _ => {}
+        }
+        prev_cmd = cmd;
+    }
+    if cur_poly.len() > 2 {
+        polys.push(cur_poly);
+    }
+    polys
+}
+/// SVG 签名栅格化：viewBox 映射到高 128px 位图，2x2 超采样抗锯齿。
+/// 返回 (w, h, RGBA)。无路径/解析失败返回 None（调用方回退姓名文字）。
+fn rasterize_svg(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let text = String::from_utf8_lossy(bytes).to_string();
+    // 去注释与 metadata（内含编辑器私有数据，可能有伪标签）
+    let mut clean = String::new();
+    let mut rest = text.as_str();
+    loop {
+        let meta = rest.find("<metadata");
+        let comment = rest.find("<!--");
+        let (pos, end_pat) = match (meta, comment) {
+            (Some(a), Some(b)) if a < b => (a, "</metadata>"),
+            (Some(a), None) => (a, "</metadata>"),
+            (_, Some(b)) => (b, "-->"),
+            (None, None) => break,
+        };
+        clean.push_str(&rest[..pos]);
+        match rest[pos..].find(end_pat) {
+            Some(e) => rest = &rest[pos + e + end_pat.len()..],
+            None => {
+                // 自闭合 <metadata/>
+                match rest[pos..].find("/>") {
+                    Some(e) => rest = &rest[pos + e + 2..],
+                    None => break,
+                }
+            }
+        }
+    }
+    clean.push_str(rest);
+    // viewBox
+    let svg_tag_end = clean.find("<svg")?;
+    let svg_tag = &clean[svg_tag_end..clean[svg_tag_end..].find('>')? + svg_tag_end];
+    let (vx, vy, vw, vh) = match svg_attr(svg_tag, "viewBox") {
+        Some(vb) => {
+            let nums: Vec<f64> = vb.split(|c: char| c == ',' || c.is_whitespace())
+                .filter(|x| !x.is_empty()).filter_map(|x| x.parse().ok()).collect();
+            if nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0 {
+                (nums[0], nums[1], nums[2], nums[3])
+            } else {
+                return None;
+            }
+        }
+        None => {
+            let num = |k: &str| svg_attr(svg_tag, k)
+                .and_then(|v| v.trim_end_matches("mm").trim_end_matches("px")
+                    .parse::<f64>().ok());
+            (0.0, 0.0, num("width")?, num("height")?)
+        }
+    };
+    // class 样式 fill
+    let mut class_fill: HashMap<String, Option<(u8, u8, u8)>> = HashMap::new();
+    let mut scan = clean.as_str();
+    while let Some(pos) = scan.find('{') {
+        let before = &scan[..pos];
+        if let Some(dot) = before.rfind('.') {
+            let name: String = before[dot + 1..].chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
+                .collect();
+            if let Some(close) = scan[pos..].find('}') {
+                let body = &scan[pos..pos + close];
+                if let Some(fp) = body.find("fill:") {
+                    let val: String = body[fp + 5..].chars()
+                        .take_while(|c| *c != ';' && *c != '}').collect();
+                    if let Some(c) = parse_svg_color(&val) {
+                        class_fill.insert(name, c);
+                    }
+                }
+            }
+        }
+        scan = &scan[pos + 1..];
+    }
+    let svg_even_odd = clean.contains("fill-rule:evenodd")
+        || clean.contains("fill-rule: evenodd");
+    // 目标位图
+    let th = 128u32;
+    let tw = ((th as f64 * vw / vh).round() as u32).clamp(16, 640);
+    let scale_x = tw as f64 / vw;
+    let scale_y = th as f64 / vh;
+    let mut rgba = vec![0u8; (tw * th * 4) as usize];
+    // 顺序扫描 g/path，维护 transform 栈
+    let mut mat_stack: Vec<Mat> = vec![[1.0, 0.0, 0.0, 1.0, 0.0, 0.0]];
+    let mut pos = 0usize;
+    let mut painted = false;
+    while pos < clean.len() {
+        let Some(lt) = clean[pos..].find('<') else { break };
+        let start = pos + lt;
+        let Some(gt) = clean[start..].find('>') else { break };
+        let tag = &clean[start..start + gt + 1];
+        pos = start + gt + 1;
+        if tag.starts_with("</g") {
+            if mat_stack.len() > 1 {
+                mat_stack.pop();
+            }
+            continue;
+        }
+        if tag.starts_with("<g") && (tag.as_bytes().get(2).map(|b| b.is_ascii_whitespace() || *b == b'>').unwrap_or(false)) {
+            if tag.ends_with("/>") {
+                continue;
+            }
+            let cur = *mat_stack.last().unwrap();
+            let m = svg_attr(tag, "transform").map(parse_svg_transform)
+                .unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+            mat_stack.push(mat_mul(cur, m));
+            continue;
+        }
+        if !tag.starts_with("<path") {
+            continue;
+        }
+        let Some(d) = svg_attr(tag, "d") else { continue };
+        // 填充色：fill 属性 > style > class > 默认黑；fill:none 跳过
+        let mut fill: Option<Option<(u8, u8, u8)>> = None;
+        if let Some(f) = svg_attr(tag, "fill") {
+            fill = parse_svg_color(f);
+        }
+        if fill.is_none() {
+            if let Some(style) = svg_attr(tag, "style") {
+                if let Some(fp) = style.find("fill:") {
+                    let val: String = style[fp + 5..].chars()
+                        .take_while(|c| *c != ';').collect();
+                    fill = parse_svg_color(&val);
+                }
+            }
+        }
+        if fill.is_none() {
+            if let Some(class) = svg_attr(tag, "class") {
+                for name in class.split_whitespace() {
+                    if let Some(c) = class_fill.get(name) {
+                        fill = Some(*c);
+                        break;
+                    }
+                }
+            }
+        }
+        let Some(color) = fill.unwrap_or(Some((0, 0, 0))) else { continue };
+        let even_odd = svg_even_odd
+            || svg_attr(tag, "fill-rule").map(|v| v.contains("evenodd")).unwrap_or(false);
+        let cur = *mat_stack.last().unwrap();
+        let m = svg_attr(tag, "transform").map(parse_svg_transform)
+            .map(|pm| mat_mul(cur, pm)).unwrap_or(cur);
+        let polys = svg_path_polys(d, m);
+        if polys.is_empty() {
+            continue;
+        }
+        // 映射到像素坐标
+        let polys_px: Vec<Vec<(f64, f64)>> = polys.iter().map(|poly| {
+            poly.iter().map(|(x, y)| ((x - vx) * scale_x, (y - vy) * scale_y)).collect()
+        }).collect();
+        // 扫描线填充（2x2 超采样）
+        const SS: i32 = 2;
+        let mut cover = vec![0u8; (tw * th) as usize];
+        for sy in 0..th as i32 * SS {
+            let y = (sy as f64 + 0.5) / SS as f64;
+            // 交点 (x, 方向)
+            let mut hits: Vec<(f64, i32)> = Vec::new();
+            for poly in &polys_px {
+                let n = poly.len();
+                for i in 0..n {
+                    let (x1, y1) = poly[i];
+                    let (x2, y2) = poly[(i + 1) % n];
+                    if (y1 <= y && y2 > y) || (y2 <= y && y1 > y) {
+                        let x = x1 + (y - y1) / (y2 - y1) * (x2 - x1);
+                        hits.push((x, if y2 > y1 { 1 } else { -1 }));
+                    }
+                }
+            }
+            if hits.is_empty() {
+                continue;
+            }
+            hits.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            let py = (sy / SS) as usize;
+            let mut winding = 0i32;
+            for w in hits.windows(2) {
+                winding += w[0].1;
+                let inside = if even_odd { winding % 2 != 0 } else { winding != 0 };
+                if !inside {
+                    continue;
+                }
+                let x_from = w[0].0.max(0.0);
+                let x_to = w[1].0.min(tw as f64);
+                if x_to <= x_from {
+                    continue;
+                }
+                for sx in 0..tw as i32 * SS {
+                    let x = (sx as f64 + 0.5) / SS as f64;
+                    if x >= x_from && x < x_to {
+                        let px = (sx / SS) as usize;
+                        let idx = py * tw as usize + px;
+                        if cover[idx] < (SS * SS) as u8 {
+                            cover[idx] += 1;
+                        }
+                    }
+                }
+            }
+        }
+        for (i, cov) in cover.iter().enumerate() {
+            if *cov == 0 {
+                continue;
+            }
+            painted = true;
+            let a = *cov as f64 / (SS * SS) as f64;
+            let base = i * 4;
+            let old_a = rgba[base + 3] as f64 / 255.0;
+            let new_a = a + old_a * (1.0 - a);
+            if new_a <= 0.0 {
+                continue;
+            }
+            for ch in 0..3 {
+                let src = [color.0, color.1, color.2][ch] as f64;
+                let dst = rgba[base + ch] as f64;
+                rgba[base + ch] = ((src * a + dst * old_a * (1.0 - a)) / new_a)
+                    .round().clamp(0.0, 255.0) as u8;
+            }
+            rgba[base + 3] = (new_a * 255.0).round() as u8;
+        }
+    }
+    if painted { Some((tw, th, rgba)) } else { None }
+}
+/// 按姓名取签名图片（Excel/PDF 用）：SVG 栅格化 PNG、PNG 原样、JPG 原样；
+/// 无签名/格式不支持返回 None，调用方回退显示姓名（与预览一致）。
+pub(crate) fn signature_image(raw: &HashMap<String, Vec<Value>>, name: &str)
+    -> Option<SigImage> {
+    if name.trim().is_empty() {
+        return None;
+    }
+    let sig = rows_of(raw, "people").iter()
+        .find(|p| s(p, "name") == name)
+        .map(|p| s(p, "signature")).unwrap_or_default();
+    let (head, b64) = sig.split_once(',')?;
+    if !head.starts_with("data:") || !head.ends_with(";base64") {
+        return None;
+    }
+    let mime = head.trim_start_matches("data:").trim_end_matches(";base64");
+    let bytes = b64_decode(b64)?;
+    match mime {
+        "image/svg+xml" => {
+            let (w, h, rgba) = rasterize_svg(&bytes)?;
+            let png = encode_png_rgba(w, h, &rgba);
+            let pdf = decode_png(&png)?;
+            Some(SigImage { data: png, ext: "png", w, h, pdf })
+        }
+        "image/png" => {
+            let pdf = decode_png(&bytes)?;
+            Some(SigImage { data: bytes, ext: "png", w: pdf.w, h: pdf.h, pdf })
+        }
+        "image/jpeg" | "image/jpg" => {
+            let (w, h, cs) = jpeg_dims(&bytes)?;
+            let pdf = PdfImage {
+                w, h, rgb: Vec::new(), alpha: None,
+                jpeg: Some((bytes.clone(), cs)),
+            };
+            Some(SigImage { data: bytes, ext: "jpeg", w, h, pdf })
+        }
+        _ => None,
+    }
 }
 /// TrueType 子集化：只保留用到的 glyph（+ .notdef + composite 依赖闭包），
 /// glyph 重映射为紧凑新 id，重建 glyf/loca/head/hhea/maxp/hmtx/cmap(format12)/
@@ -2814,7 +3830,7 @@ fn subset_font(f: &PdfFont, used: &[(u16, u32)])
     Some((out, remap))
 }
 fn pdf_serialize(pages: &[PdfPage], font: Option<&PdfFont>,
-                 image: Option<&PdfImage>) -> Vec<u8> {
+                 images: &[PdfImage]) -> Vec<u8> {
     // 收集用字（旧 gid, 码点）
     let mut used: Vec<(u16, u32)> = Vec::new();
     if let Some(f) = font {
@@ -2860,7 +3876,14 @@ fn pdf_serialize(pages: &[PdfPage], font: Option<&PdfFont>,
     // 1 catalog, 2 pages, 3 font, 4 cidfont, 5 descriptor, 6 fontfile, 7 tounicode,
     // 8.. page/content 交替，其后图片 XObject（+ SMask）
     let page_ids: Vec<usize> = (0..n_pages).map(|i| 8 + i * 2).collect();
-    let image_id = 8 + n_pages * 2;
+    // 图片 XObject 依次排在页面对象之后；带 alpha 的图紧跟 SMask 对象，
+    // 先算每张图的起始对象号。
+    let mut image_ids: Vec<usize> = Vec::new();
+    let mut next_id = 8 + n_pages * 2;
+    for img in images {
+        image_ids.push(next_id);
+        next_id += if img.alpha.is_some() { 2 } else { 1 };
+    }
     objects.push(b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
     objects.push(format!("<< /Type /Pages /Kids [{}] /Count {} >>",
         page_ids.iter().map(|i| format!("{i} 0 R")).collect::<Vec<_>>().join(" "),
@@ -2923,10 +3946,12 @@ fn pdf_serialize(pages: &[PdfPage], font: Option<&PdfFont>,
     }
     for (i, page) in pages.iter().enumerate() {
         let content_id = page_ids[i] + 1;
-        let xobject = if image.is_some() {
-            format!(" /XObject << /Im1 {} 0 R >>", image_id)
-        } else {
+        let xobject = if images.is_empty() {
             String::new()
+        } else {
+            format!(" /XObject << {} >>", image_ids.iter().enumerate()
+                .map(|(i, id)| format!("/Im{} {} 0 R", i + 1, id))
+                .collect::<Vec<_>>().join(" "))
         };
         objects.push(format!(
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {:.2} {:.2}] /Resources << /Font << /F1 3 0 R >>{} >> /Contents {} 0 R >>",
@@ -2956,11 +3981,11 @@ fn pdf_serialize(pages: &[PdfPage], font: Option<&PdfFont>,
                         "0.5 w {:.2} {:.2} {:.2} {:.2} re S\n",
                         x, page.h - y - h, w, h));
                 }
-                PdfOp::Image { x, y, w, h } => {
-                    if image.is_some() {
+                PdfOp::Image { x, y, w, h, idx } => {
+                    if *idx < images.len() {
                         content.push_str(&format!(
-                            "q {:.2} 0 0 {:.2} {:.2} {:.2} cm /Im1 Do Q\n",
-                            w, h, x, page.h - y - h));
+                            "q {:.2} 0 0 {:.2} {:.2} {:.2} cm /Im{} Do Q\n",
+                            w, h, x, page.h - y - h, idx + 1));
                     }
                 }
             }
@@ -2968,10 +3993,19 @@ fn pdf_serialize(pages: &[PdfPage], font: Option<&PdfFont>,
         objects.push(format!("<< /Length {} >>\nstream\n{}endstream",
                              content.len(), content).into_bytes());
     }
-    if let Some(img) = image {
+    for (ii, img) in images.iter().enumerate() {
+        if let Some((jpeg, cs)) = &img.jpeg {
+            let mut obj = format!(
+                "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /{} /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\nstream\n",
+                img.w, img.h, cs, jpeg.len()).into_bytes();
+            obj.extend_from_slice(jpeg);
+            obj.extend_from_slice(b"\nendstream");
+            objects.push(obj);
+            continue;
+        }
         let rgb_z = zlib_compress(&img.rgb);
         let smask = if img.alpha.is_some() {
-            format!(" /SMask {} 0 R", image_id + 1)
+            format!(" /SMask {} 0 R", image_ids[ii] + 1)
         } else {
             String::new()
         };
@@ -3026,7 +4060,7 @@ fn tpl_col_widths_pt(tpl: &Value, geom: &PageGeom) -> Vec<f64> {
 pub(crate) fn build_notice_pdf(raw: &HashMap<String, Vec<Value>>, n: &Value) -> Vec<u8> {
     build_notice_pdf_tpl(raw, n, &template_of(raw, "notice"))
 }
-fn build_notice_pdf_tpl(raw: &HashMap<String, Vec<Value>>, n: &Value,
+pub(crate) fn build_notice_pdf_tpl(raw: &HashMap<String, Vec<Value>>, n: &Value,
                         tpl_in: &Value) -> Vec<u8> {
     let tpl = tpl_in.clone();
     let geom = page_geom(&tpl);
@@ -3034,19 +4068,21 @@ fn build_notice_pdf_tpl(raw: &HashMap<String, Vec<Value>>, n: &Value,
     let f = font.as_ref();
     let mut pages = vec![geom.new_page()];
     let mut y = geom.top;
-    // 标题 22
-    {
+    // 标题 22（长标题换行不溢出）
+    for line in wrap_text(f, &s(&tpl, "title"), geom.content_w(), 22.0) {
+        y = pdf_ensure(&mut pages, &geom, y, 34.0);
         let page = pages.last_mut().unwrap();
         pdf_text_center(page, f, (geom.left + geom.right) / 2.0, y + 22.0,
-                        22.0, true, &s(&tpl, "title"));
+                        22.0, true, &line);
+        y += 34.0;
     }
-    y += 34.0;
     // 信息栏 10
     let infos = tpl.get("infos").and_then(|c| c.as_array()).cloned().unwrap_or_default();
     let info_text = infos.iter().map(|inf| format!("{}：{}", s(inf, "label"),
         info_val(raw, n, &s(inf, "field"), Some(inf))))
         .collect::<Vec<_>>().join("    ");
     for line in wrap_text(f, &info_text, geom.content_w(), 10.0) {
+        y = pdf_ensure(&mut pages, &geom, y, 15.0);
         let page = pages.last_mut().unwrap();
         pdf_text(page, geom.left, y + 10.0, 10.0, false, &line);
         y += 15.0;
@@ -3065,19 +4101,13 @@ fn build_notice_pdf_tpl(raw: &HashMap<String, Vec<Value>>, n: &Value,
                  ![2, 3, 8].contains(&ci))
             }).collect()
         }).collect();
-    let row_min = (fnum(&tpl, "row_height") * 0.75).clamp(18.0, 90.0);
-    let pad_x = tpl_param(&tpl, "pad_x", 6.0, 0.0, 24.0) * 0.75;
-    let pad_y = tpl_param(&tpl, "pad_y", 4.0, 0.0, 20.0) * 0.75;
+    let row_min = tpl_row_min_px(&tpl, 65.0) * 0.75;
+    let pad_x = tpl_pad_x(&tpl) * 0.75;
+    let pad_y = tpl_pad_y(&tpl) * 0.75;
     let lh = tpl_param(&tpl, "line_height", 1.5, 1.0, 3.0);
     y = pdf_table_pad(&mut pages, &geom, f, y, &col_ws, Some(&heads), &rows,
                   10.0, row_min, false, pad_x, pad_y, lh);
     let show = |k: &str| tpl.get(k).and_then(|x| x.as_bool()).unwrap_or(true);
-    let ensure = |pages: &mut Vec<PdfPage>, y: &mut f64, need: f64| {
-        if *y + need > geom.bottom {
-            pages.push(geom.new_page());
-            *y = geom.top;
-        }
-    };
     if show("show_spare") && col_ws.len() >= 4 {
         let w3: f64 = col_ws.iter().take(3).sum();
         let rest: f64 = col_ws.iter().skip(3).sum();
@@ -3085,13 +4115,11 @@ fn build_notice_pdf_tpl(raw: &HashMap<String, Vec<Value>>, n: &Value,
         let spare = if spare.is_empty() { "/".to_string() } else { spare };
         y = pdf_table_pad(&mut pages, &geom, f, y, &[w3, rest], None,
                       &[vec![("备品说明：".into(), false), (spare, false)]],
-                      10.0, 22.0, false, pad_x, pad_y, lh);
+                      10.0, 20.0, false, pad_x, pad_y, lh);
     }
-    // 文件确认部门固定格式两行
+    // 文件确认部门固定格式两行（跨列宽度以 Excel 原表为准，同预览/Excel）
     if col_ws.len() >= 2 {
-        let label_w: f64 = col_ws.iter().take(2).sum();
-        let dept_w = (col_ws.iter().sum::<f64>() - label_w) / 5.0;
-        let ws = vec![label_w, dept_w, dept_w, dept_w, dept_w, dept_w];
+        let ws = dept_confirm_widths(&col_ws);
         y = pdf_table_pad(&mut pages, &geom, f, y, &ws, None, &[
             vec![("文件确认部门：".into(), true), ("技术部：".into(), false),
                  ("生产部：".into(), false), ("采购部：".into(), false),
@@ -3099,7 +4127,7 @@ fn build_notice_pdf_tpl(raw: &HashMap<String, Vec<Value>>, n: &Value,
             vec![("".into(), true), ("日期：".into(), false), ("日期：".into(), false),
                  ("日期：".into(), false), ("日期：".into(), false),
                  ("日期".into(), false)],
-        ], 10.0, 26.0, false, pad_x, pad_y, lh);
+        ], 10.0, 25.5, false, pad_x, pad_y, lh);
     }
     let check = |opts: &[&str], sel: &[String]| -> String {
         opts.iter().map(|o| format!("{} {o}",
@@ -3123,30 +4151,83 @@ fn build_notice_pdf_tpl(raw: &HashMap<String, Vec<Value>>, n: &Value,
     }
     for line in lines {
         for wl in wrap_text(f, &line, geom.content_w(), 10.0) {
-            ensure(&mut pages, &mut y, 16.0);
+            y = pdf_ensure(&mut pages, &geom, y, 18.0);
             let page = pages.last_mut().unwrap();
             pdf_text(page, geom.left, y + 12.0, 10.0, false, &wl);
-            y += 16.0;
+            y += 18.0;
         }
     }
+    // 审核/制表签名图片（与预览/Excel 同尺寸）；无图回退姓名
+    let mut sig_images: Vec<PdfImage> = Vec::new();
     if show("show_sign") {
-        ensure(&mut pages, &mut y, 30.0);
+        let auditor_sig = signature_image(raw, &s(n, "auditor"));
+        let maker_sig = signature_image(raw, &s(n, "maker"));
+        let has_sig = auditor_sig.is_some() || maker_sig.is_some();
+        y = pdf_ensure(&mut pages, &geom, y, if has_sig { 38.0 } else { 30.0 });
         y += 8.0;
-        let page = pages.last_mut().unwrap();
-        pdf_text(page, geom.left + 40.0, y + 12.0, 10.0, false,
-                 &format!("审核：{}", s(n, "auditor")));
-        pdf_text(page, geom.left + geom.content_w() / 2.0, y + 12.0, 10.0, false,
-                 &format!("制表：{}", s(n, "maker")));
-        y += 24.0;
+        let label_w = text_width(f, "审核：", 10.0);
+        for (sig, x, label, name) in [
+            (auditor_sig, geom.left + 40.0, "审核：", s(n, "auditor")),
+            (maker_sig, geom.left + geom.content_w() / 2.0, "制表：", s(n, "maker")),
+        ] {
+            let page = pages.last_mut().unwrap();
+            match sig {
+                Some(sig) => {
+                    pdf_text(page, x, y + 18.0, 10.0, false, label);
+                    let (sw, sh_pt) = sig_display_pt(sig.w, sig.h);
+                    page.ops.push(PdfOp::Image {
+                        x: x + label_w + 4.0, y: y + 2.0, w: sw, h: sh_pt,
+                        idx: sig_images.len(),
+                    });
+                    sig_images.push(sig.pdf);
+                }
+                None => {
+                    pdf_text(page, x, y + 12.0, 10.0, false,
+                             &format!("{label}{name}"));
+                }
+            }
+        }
+        y += if has_sig { 30.0 } else { 24.0 };
     }
-    ensure(&mut pages, &mut y, 20.0);
-    // 页脚贴内容区底边（下边距越大页脚越靠上），内容已占满时紧随其后
-    let foot_y = (geom.bottom - 4.0).max(y + 16.0);
-    let page = pages.last_mut().unwrap();
-    pdf_text(page, geom.left, foot_y, 10.0, false, &s(&tpl, "company"));
-    pdf_text_right(page, f, geom.right, foot_y, 10.0, false,
-                   &format!("表单编号：{}", s(&tpl, "form_no")));
-    pdf_serialize(&pages, f, None)
+    // 针式纸一单一张：内容超一页时整单等比缩到一页（同 Excel fit 宽高），
+    // 页脚在缩放后按原尺寸贴内容区底边。
+    if s(&tpl, "page_size").starts_with("针式") && pages.len() > 1 {
+        let content_h = (geom.bottom - geom.top).max(40.0);
+        let total_h = (pages.len() - 1) as f64 * content_h + (y - geom.top);
+        // 预留页脚高，缩放后页脚仍在同一页
+        let scale = ((content_h - 24.0).max(40.0) / total_h).min(1.0);
+        let mut merged = geom.new_page();
+        for (pi, page) in pages.iter().enumerate() {
+            let y_off = pi as f64 * content_h;
+            for op in &page.ops {
+                let tx = |x: f64| geom.left + (x - geom.left) * scale;
+                let ty = |yy: f64| geom.top + (yy + y_off - geom.top) * scale;
+                merged.ops.push(match op {
+                    PdfOp::Text { x, y, size, bold, text } => PdfOp::Text {
+                        x: tx(*x), y: ty(*y), size: size * scale,
+                        bold: *bold, text: text.clone(),
+                    },
+                    PdfOp::Line { x1, y1, x2, y2, w } => PdfOp::Line {
+                        x1: tx(*x1), y1: ty(*y1), x2: tx(*x2), y2: ty(*y2),
+                        w: w * scale,
+                    },
+                    PdfOp::Rect { x, y, w, h, fill } => PdfOp::Rect {
+                        x: tx(*x), y: ty(*y), w: w * scale, h: h * scale,
+                        fill: *fill,
+                    },
+                    PdfOp::Image { x, y, w, h, idx } => PdfOp::Image {
+                        x: tx(*x), y: ty(*y), w: w * scale, h: h * scale,
+                        idx: *idx,
+                    },
+                });
+            }
+        }
+        pages = vec![merged];
+        y = geom.top + total_h * scale;
+    }
+    pdf_footer(&mut pages, &geom, f, y, 10.0, &s(&tpl, "company"),
+               &format!("表单编号：{}", s(&tpl, "form_no")));
+    pdf_serialize(&pages, f, &sig_images)
 }
 /// BOM PDF：母版标题18/右上8/正文10，页脚第x页/共y页+表单编号，页面照模板。
 /// logo 运行时读 exe/db 同目录 logo.png（自写 PNG 解码嵌 Image XObject +
@@ -3184,24 +4265,35 @@ fn build_bom_pdf_tpl(raw: &HashMap<String, Vec<Value>>, bom: &Value,
                 lh = lw / aspect;
             }
             page.ops.push(PdfOp::Image {
-                x: geom.left, y: y + (36.0 - lh) / 2.0, w: lw, h: lh,
+                x: geom.left, y: y + (36.0 - lh) / 2.0, w: lw, h: lh, idx: 0,
             });
         } else {
-            pdf_text(page, geom.left, y + 16.0, 15.0, true, "荃鼎医疗");
-            pdf_text(page, geom.left, y + 29.0, 8.0, false,
-                     &s(&tpl, "company"));
+            // 无 logo 回退模板公司抬头（同预览/Excel），长抬头换行
+            for (i, line) in wrap_text(f, &s(&tpl, "company"),
+                                       geom.content_w() * 0.32, 15.0)
+                .iter().enumerate() {
+                pdf_text(page, geom.left, y + 16.0 + i as f64 * 18.0,
+                         15.0, true, line);
+            }
         }
-        pdf_text_center(page, f, (geom.left + geom.right) / 2.0, y + 22.0,
-                        18.0, true, &s(&tpl, "title"));
+        for (i, line) in wrap_text(f, &s(&tpl, "title"),
+                                   geom.content_w() * 0.40, 18.0)
+            .iter().enumerate() {
+            pdf_text_center(page, f, (geom.left + geom.right) / 2.0,
+                            y + 22.0 + i as f64 * 22.0, 18.0, true, line);
+        }
         let date = s(bom, "created_at").chars().take(10).collect::<String>()
             .replace('-', "/");
-        for (i, line) in [
+        let mut ry = y + 10.0;
+        for line in [
             format!("文件编号 ：{}", s(bom, "item_code")),
             format!("版本：{:.1}", fnum(bom, "version")),
             format!("制定日期：{date}"),
-        ].iter().enumerate() {
-            pdf_text_right(page, f, geom.right, y + 10.0 + i as f64 * 11.0,
-                           8.0, true, line);
+        ] {
+            for wl in wrap_text(f, &line, geom.content_w() * 0.30, 8.0) {
+                pdf_text_right(page, f, geom.right, ry, 8.0, true, &wl);
+                ry += 11.0;
+            }
         }
         page.ops.push(PdfOp::Line {
             x1: geom.left, y1: y + 38.0, x2: geom.right, y2: y + 38.0, w: 1.2,
@@ -3209,16 +4301,25 @@ fn build_bom_pdf_tpl(raw: &HashMap<String, Vec<Value>>, bom: &Value,
     }
     y += 46.0;
     {
-        let page = pages.last_mut().unwrap();
+        // 信息栏三段各自换行增高，长客户/产品名不与相邻段重叠
         let cw = geom.content_w();
-        pdf_text(page, geom.left, y + 10.0, 10.0, true,
-                 &format!("客户名称：{}", s(bom, "customer")));
-        pdf_text(page, geom.left + cw * 0.38, y + 10.0, 10.0, true,
-                 &format!("产品编码：{}", s(bom, "item_code")));
-        pdf_text(page, geom.left + cw * 0.62, y + 10.0, 10.0, true,
-                 &format!("产品名称：{prod_name}"));
+        let segs = [
+            (0.0, 0.38, format!("客户名称：{}", s(bom, "customer"))),
+            (0.38, 0.24, format!("产品编码：{}", s(bom, "item_code"))),
+            (0.62, 0.38, format!("产品名称：{prod_name}")),
+        ];
+        let mut max_lines = 1usize;
+        let page = pages.last_mut().unwrap();
+        for (fx, fw, text) in &segs {
+            let lines = wrap_text(f, text, cw * fw - 6.0, 10.0);
+            max_lines = max_lines.max(lines.len());
+            for (i, line) in lines.iter().enumerate() {
+                pdf_text(page, geom.left + cw * fx, y + 10.0 + i as f64 * 14.0,
+                         10.0, true, line);
+            }
+        }
+        y += 10.0 + max_lines as f64 * 14.0;
     }
-    y += 18.0;
     let col_ws = tpl_col_widths_pt(&tpl, &geom);
     let heads = tpl_heads(&tpl, &["序号", "物料编码", "物料名称", "单位",
                                  "单件用量", "备注"]);
@@ -3233,17 +4334,23 @@ fn build_bom_pdf_tpl(raw: &HashMap<String, Vec<Value>>, bom: &Value,
                 (custom.unwrap_or_else(|| v.clone()), ci != 2)
             }).collect()
         }).collect();
-    let row_min = (fnum(&tpl, "row_height") * 0.75).clamp(14.0, 60.0);
-    y = pdf_table_pad(&mut pages, &geom, f, y, &col_ws, Some(&heads), &rows,
-                  10.0, row_min, true,
-                  tpl_param(&tpl, "pad_x", 6.0, 0.0, 24.0) * 0.75,
-                  tpl_param(&tpl, "pad_y", 4.0, 0.0, 20.0) * 0.75,
-                  tpl_param(&tpl, "line_height", 1.5, 1.0, 3.0));
-    if y + 44.0 > geom.bottom {
-        pages.push(geom.new_page());
-        y = geom.top;
+    let row_min = tpl_row_min_px(&tpl, 26.0) * 0.75;
+    // 页脚预留在内容区内：表格底边上收 16pt，页脚不落下边距被裁
+    let mut tgeom = PageGeom {
+        w: geom.w, h: geom.h, left: geom.left, right: geom.right,
+        top: geom.top, bottom: geom.bottom - 16.0,
+        margin_b_pt: geom.margin_b_pt,
+    };
+    if tgeom.bottom < tgeom.top + 60.0 {
+        tgeom.bottom = geom.bottom;
     }
-    {
+    y = pdf_table_pad(&mut pages, &tgeom, f, y, &col_ws, Some(&heads), &rows,
+                  10.0, row_min, true,
+                  tpl_pad_x(&tpl) * 0.75,
+                  tpl_pad_y(&tpl) * 0.75,
+                  tpl_param(&tpl, "line_height", 1.5, 1.0, 3.0));
+    if tpl.get("show_sign").and_then(|x| x.as_bool()).unwrap_or(true) {
+        y = pdf_ensure(&mut pages, &tgeom, y, 44.0);
         let page = pages.last_mut().unwrap();
         let cw = geom.content_w();
         pdf_text(page, geom.left, y + 26.0, 10.0, false, "编制：");
@@ -3252,15 +4359,15 @@ fn build_bom_pdf_tpl(raw: &HashMap<String, Vec<Value>>, bom: &Value,
     }
     let total = pages.len();
     for (i, page) in pages.iter_mut().enumerate() {
-        // 页脚位于下边距带内（随下边距移动），至少离纸边 9pt 不裁切
-        let foot_y = geom.h - (geom.margin_b_pt * 0.55).max(9.0);
+        // 页脚贴内容区底边内侧（下边距为 0 也不落纸边被裁）
+        let foot_y = (geom.bottom - 4.0).min(geom.h - 6.0);
         pdf_text_center(page, f, (geom.left + geom.right) / 2.0,
                         foot_y, 9.0, false,
                         &format!("第 {} 页 / 共 {} 页", i + 1, total));
         pdf_text_right(page, f, geom.right, foot_y, 9.0, false,
                        &format!("表单编号：{}", s(&tpl, "form_no")));
     }
-    pdf_serialize(&pages, f, logo_img.as_ref())
+    pdf_serialize(&pages, f, &logo_img.into_iter().collect::<Vec<_>>())
 }
 
 // ---------- 启动：预置补齐 + 重置登录密码 flag（Go Store.load） ----------
@@ -3313,6 +4420,34 @@ pub(crate) fn startup_prepare(data: Data) -> (Data, String) {
         }
         Err(e) => (data, format!("启动补齐保存失败：{e}")),
     }
+}
+
+/// 工单搜索文本：工单号/产品编码/名称/状态/通知单号/仓库（不限 50 张）。
+pub(crate) fn wo_search_text(raw: &HashMap<String, Vec<Value>>, w: &Value) -> String {
+    let prod_name = find_in(raw, "items", "code", &s(w, "production_item"))
+        .map(|v| s(v, "name")).unwrap_or_default();
+    format!("{} {} {} {} {} {} {} {}",
+        s(w, "id"), s(w, "production_item"), prod_name,
+        s(w, "status"), status_cn(&s(w, "status")),
+        s(w, "notice_id"), s(w, "wip_warehouse"), s(w, "fg_warehouse"))
+        .to_lowercase()
+}
+/// 库存单据搜索文本：单号/类型/日期/状态/工单号/备注/明细物料/批次/仓库。
+pub(crate) fn se_search_text(raw: &HashMap<String, Vec<Value>>, e: &Value) -> String {
+    let mut hay = format!("{} {} {} {} {} {} {}",
+        s(e, "id"), s(e, "purpose"), purpose_cn(&s(e, "purpose")),
+        s(e, "posting_date"), status_cn(&s(e, "status")),
+        s(e, "work_order_id"), s(e, "remarks"));
+    if let Some(details) = e.get("details").and_then(|d| d.as_array()) {
+        for d in details {
+            let name = find_in(raw, "items", "code", &s(d, "item_code"))
+                .map(|v| s(v, "name")).unwrap_or_default();
+            hay.push_str(&format!(" {} {} {} {} {}",
+                s(d, "item_code"), name, s(d, "batch_no"),
+                s(d, "source_warehouse"), s(d, "target_warehouse")));
+        }
+    }
+    hay.to_lowercase()
 }
 
 impl Erp {
@@ -3395,6 +4530,376 @@ impl Erp {
             }
             Err(e) => self.notice = e,
         }
+    }
+    /// 导出选中工单（实际单据按工单模板出纸，非样张第一张）。
+    pub(crate) fn export_work_order(&mut self, id: &str, pdf: bool) {
+        if !self.perm_ok("export", "导出") { return; }
+        let Some(w) = find_in(&self.data.raw, "work_orders", "id", id).cloned()
+        else {
+            self.notice = format!("工单 {id} 不存在");
+            return;
+        };
+        let tpl = template_of(&self.data.raw, "workorder");
+        let rows = generic_rows_of("workorder", &w);
+        let (name, data) = if pdf {
+            (format!("WorkOrder_{id}.pdf"),
+             build_generic_pdf_obj(&self.data.raw, &tpl, &w, &rows))
+        } else {
+            (format!("WorkOrder_{id}.xlsx"),
+             build_generic_xlsx_obj(&self.data.raw, &tpl, &w, &rows))
+        };
+        match write_export_file(&name, &data) {
+            Ok(path) => {
+                self.notice = format!("已导出到 {}（{} KB）{}",
+                    path.display(), data.len() / 1024,
+                    if pdf { "，已调用系统阅读器打开，在阅读器里打印" } else { "" });
+                if pdf {
+                    open_system(&path);
+                }
+            }
+            Err(e) => self.notice = e,
+        }
+    }
+    /// 导出选中库存单据（实际单据按库存单据模板出纸，非样张第一张）。
+    pub(crate) fn export_stock_entry(&mut self, id: &str, pdf: bool) {
+        if !self.perm_ok("export", "导出") { return; }
+        let Some(e) = find_in(&self.data.raw, "stock_entries", "id", id).cloned()
+        else {
+            self.notice = format!("库存单据 {id} 不存在");
+            return;
+        };
+        let tpl = template_of(&self.data.raw, "stockentry");
+        let rows = generic_rows_of("stockentry", &e);
+        let (name, data) = if pdf {
+            (format!("StockEntry_{id}.pdf"),
+             build_generic_pdf_obj(&self.data.raw, &tpl, &e, &rows))
+        } else {
+            (format!("StockEntry_{id}.xlsx"),
+             build_generic_xlsx_obj(&self.data.raw, &tpl, &e, &rows))
+        };
+        match write_export_file(&name, &data) {
+            Ok(path) => {
+                self.notice = format!("已导出到 {}（{} KB）{}",
+                    path.display(), data.len() / 1024,
+                    if pdf { "，已调用系统阅读器打开，在阅读器里打印" } else { "" });
+                if pdf {
+                    open_system(&path);
+                }
+            }
+            Err(e) => self.notice = e,
+        }
+    }
+    /// 工单独立页（v0.10.0）：上栏全部工单搜索清单（不限 50 张、虚拟滚动），
+    /// 下栏选中工单实际纸面 + 详情/领料/完工 + 导出；无通知单也能进。
+    pub(crate) fn render_work_orders(&mut self, cx: &mut Context<Self>)
+        -> gpui::AnyElement {
+        let q = self.search.trim().to_lowercase();
+        let mut wos: Vec<Value> = rows_of(&self.data.raw, "work_orders").to_vec();
+        wos.reverse();
+        let total_count = wos.len();
+        let rows: Vec<Value> = wos.iter()
+            .filter(|w| q.is_empty()
+                || wo_search_text(&self.data.raw, w).contains(&q))
+            .cloned().collect();
+        if !rows.iter().any(|w| s(w, "id") == self.wo_sel) {
+            self.wo_sel = rows.first().map(|w| s(w, "id")).unwrap_or_default();
+        }
+        let sel = self.wo_sel.clone();
+        let current = rows.iter().find(|w| s(w, "id") == sel).cloned();
+        let allowed = self.has_perm("workorders");
+        let btn_bg = if allowed { 0x0f766e } else { 0xb9c6d8 };
+        let mut root = div().flex().flex_col().gap_3().size_full()
+            .child(div().flex().items_center().gap_3()
+                .child(div().text_xl().font_weight(gpui::FontWeight::BOLD)
+                    .child("工单"))
+                .child(div().text_sm().text_color(rgb(0x5b6b7f)).child(format!(
+                    "{total_count} 张 · 上栏清单点行看下栏纸面；无通知单也可独立新建、领料、完工")))
+                .child(self.bom_btn("wo-new".into(), "＋ 独立新建工单".into(),
+                    btn_bg, 0xffffff)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_wo_new();
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                    }))));
+        if !self.notice.is_empty() {
+            root = root.child(div().text_sm().text_color(rgb(0x166534))
+                .child(self.notice.clone()));
+        }
+        root = root.child(self.input_box(Field::Search, "搜索",
+            &self.search.clone(),
+            "搜索工单号 / 产品编码 / 产品名称 / 状态 / 通知单号 / 仓库", cx));
+        let cols: Vec<(&str, f32)> = vec![
+            ("#", 44.), ("工单号", 190.), ("产品编码", 160.), ("产品名称", 260.),
+            ("计划", 90.), ("已完工", 90.), ("状态", 90.), ("通知单号", 180.),
+            ("仓库", 140.),
+        ];
+        let cell = |text: String, w: f32| div().w(px(w)).flex_none().pr_2()
+            .whitespace_nowrap().overflow_hidden().text_ellipsis().child(text);
+        let rows_data: Vec<Vec<String>> = rows.iter().enumerate().map(|(i, w)| {
+            vec![
+                format!("{}", i + 1), s(w, "id"), s(w, "production_item"),
+                self.item_of(&s(w, "production_item"))
+                    .map(|v| s(&v, "name")).unwrap_or_default(),
+                fmt_qty(fnum(w, "qty")), fmt_qty(fnum(w, "produced_qty")),
+                status_cn(&s(w, "status")),
+                if s(w, "notice_id").is_empty() {
+                    "—（独立工单）".into()
+                } else {
+                    s(w, "notice_id")
+                },
+                s(w, "wip_warehouse"),
+            ]
+        }).collect();
+        let ids: Vec<String> = rows.iter().map(|w| s(w, "id")).collect();
+        let rows_rc = Rc::new(rows_data);
+        let ids_rc = Rc::new(ids);
+        let total = rows_rc.len();
+        let entity: Entity<Self> = cx.entity();
+        root = root.child(
+            div().flex().flex_col().rounded_lg().bg(rgb(0xffffff)).border_1()
+                .border_color(rgb(0xe2e8f2)).p_3().gap_2()
+                .child(div().flex().px_3().py_2().rounded_md().bg(rgb(0xe8eef7))
+                    .text_sm().font_weight(gpui::FontWeight::BOLD).overflow_hidden()
+                    .children(cols.iter().map(|(name, w)| cell(name.to_string(), *w))))
+                .child(uniform_list("wo-list", total, move |range, _window, _cx| {
+                    range.map(|r| {
+                        let row = &rows_rc[r];
+                        let id = ids_rc[r].clone();
+                        let entity = entity.clone();
+                        div().id(SharedString::from(format!("wo-row-{r}")))
+                            .flex().items_center().px_3().h(px(32.)).overflow_hidden()
+                            .border_b_1().border_color(rgb(0xeef2f7)).cursor_pointer()
+                            .bg(if id == sel { rgb(0xeaf2fc) }
+                                else if r % 2 == 0 { rgb(0xffffff) }
+                                else { rgb(0xf7fafc) })
+                            .text_sm()
+                            .on_click(move |_, window, cx| {
+                                let id = id.clone();
+                                entity.update(cx, |this, cx| {
+                                    this.wo_sel = id;
+                                    cx.notify();
+                                });
+                                window.refresh();
+                            })
+                            .children(row.iter().zip(cols.iter())
+                                .map(|(text, (_, w))| cell(text.clone(), *w)))
+                    }).collect()
+                }).h(px(150.))));
+        match current {
+            None => {
+                root = root.child(div().rounded_lg().bg(rgb(0xffffff)).border_1()
+                    .border_color(rgb(0xe2e8f2)).p_6().flex().justify_center()
+                    .child(div().text_color(rgb(0x5b6b7f)).child(
+                        if total_count == 0 {
+                            "暂无工单，点「独立新建工单」直接开工单（不需要先建生产通知单）"
+                        } else {
+                            "没有符合搜索的工单，换个关键词试试"
+                        })));
+            }
+            Some(w) => {
+                let id = s(&w, "id");
+                let mut bar = div().flex().items_center().gap_2().flex_wrap()
+                    .child(div().font_weight(gpui::FontWeight::BOLD).child(id.clone()))
+                    .child(div().text_sm().text_color(rgb(0x5b6b7f)).child(format!(
+                        "{} · 计划 {} · 已完工 {} · {}",
+                        self.item_of(&s(&w, "production_item"))
+                            .map(|v| s(&v, "name")).unwrap_or_default(),
+                        fmt_qty(fnum(&w, "qty")),
+                        fmt_qty(fnum(&w, "produced_qty")),
+                        status_cn(&s(&w, "status")))));
+                let id_detail = id.clone();
+                bar = bar.child(self.bom_btn("wo-detail".into(),
+                    "详情/领料/完工".into(), 0x2563eb, 0xffffff)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_wo_detail(&id_detail);
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                    })));
+                let id_xlsx = id.clone();
+                bar = bar.child(self.bom_btn("wo-export-xlsx".into(),
+                    "导出选中 Excel".into(), 0xe8eef7, 0x17233a)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.export_work_order(&id_xlsx, false);
+                        cx.notify();
+                    })));
+                let id_pdf = id.clone();
+                bar = bar.child(self.bom_btn("wo-export-pdf".into(),
+                    "导出选中 PDF".into(), 0xe8eef7, 0x17233a)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.export_work_order(&id_pdf, true);
+                        cx.notify();
+                    })));
+                let tpl = template_of(&self.data.raw, "workorder");
+                let paper_rows = generic_rows_of("workorder", &w);
+                root = root.child(div().flex().flex_col().gap_2().flex_1()
+                    .overflow_hidden()
+                    .child(bar)
+                    .child(div().id("wo-lower").flex_1().overflow_y_scroll()
+                        .flex().flex_col().gap_3()
+                        .child(self.paper_zoom_bar(cx))
+                        .child(div().id("wo-paper-wrap").bg(rgb(0xe8edf2))
+                            .rounded_lg().p_4().overflow_x_scroll()
+                            .child(self.render_generic_paper_obj(
+                                &tpl, &w, &paper_rows, false)))));
+            }
+        }
+        root.into_any_element()
+    }
+    /// 库存单据页（v0.10.0 上下两栏）：上栏全部单据搜索清单（虚拟滚动），
+    /// 下栏选中单据实际纸面 + 明细/冲销 + 导出；入库/出库/调拨新建保留。
+    pub(crate) fn render_stock_entries(&mut self, cx: &mut Context<Self>)
+        -> gpui::AnyElement {
+        let q = self.search.trim().to_lowercase();
+        let mut entries: Vec<Value> =
+            rows_of(&self.data.raw, "stock_entries").to_vec();
+        entries.reverse();
+        let total_count = entries.len();
+        let rows: Vec<Value> = entries.iter()
+            .filter(|e| q.is_empty()
+                || se_search_text(&self.data.raw, e).contains(&q))
+            .cloned().collect();
+        if !rows.iter().any(|e| s(e, "id") == self.se_sel) {
+            self.se_sel = rows.first().map(|e| s(e, "id")).unwrap_or_default();
+        }
+        let sel = self.se_sel.clone();
+        let current = rows.iter().find(|e| s(e, "id") == sel).cloned();
+        let allowed = self.has_perm("stockentries");
+        let mut head = div().flex().items_center().gap_3()
+            .child(div().text_xl().font_weight(gpui::FontWeight::BOLD)
+                .child("库存单据"))
+            .child(div().text_sm().text_color(rgb(0x5b6b7f)).child(format!(
+                "{total_count} 张 · 上栏清单点行看下栏纸面，明细/冲销在下栏工具条")));
+        for (purpose, label, color) in [
+            ("Material Receipt", "＋ 入库", 0x2563ebu32),
+            ("Material Issue", "＋ 出库", 0x0f766e),
+            ("Material Transfer", "＋ 调拨", 0x475569),
+        ] {
+            head = head.child(self.bom_btn(format!("se-new-{purpose}"),
+                label.into(), if allowed { color } else { 0xb9c6d8 }, 0xffffff)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_se_form(purpose);
+                    window.focus(&this.focus, cx);
+                    cx.notify();
+                })));
+        }
+        let mut root = div().flex().flex_col().gap_3().size_full().child(head);
+        if !self.notice.is_empty() {
+            root = root.child(div().text_sm().text_color(rgb(0x166534))
+                .child(self.notice.clone()));
+        }
+        root = root.child(self.input_box(Field::Search, "搜索",
+            &self.search.clone(),
+            "搜索单号 / 类型 / 日期 / 状态 / 工单号 / 备注 / 物料 / 批次 / 仓库", cx));
+        let cols: Vec<(&str, f32)> = vec![
+            ("#", 44.), ("单号", 210.), ("类型", 110.), ("日期", 110.),
+            ("状态", 90.), ("明细行", 80.), ("工单", 190.), ("备注", 260.),
+        ];
+        let cell = |text: String, w: f32| div().w(px(w)).flex_none().pr_2()
+            .whitespace_nowrap().overflow_hidden().text_ellipsis().child(text);
+        let rows_data: Vec<Vec<String>> = rows.iter().enumerate().map(|(i, e)| {
+            vec![
+                format!("{}", i + 1), s(e, "id"),
+                purpose_cn(&s(e, "purpose")), s(e, "posting_date"),
+                status_cn(&s(e, "status")),
+                e.get("details").and_then(|d| d.as_array())
+                    .map(|a| a.len().to_string()).unwrap_or_default(),
+                s(e, "work_order_id"), s(e, "remarks"),
+            ]
+        }).collect();
+        let ids: Vec<String> = rows.iter().map(|e| s(e, "id")).collect();
+        let rows_rc = Rc::new(rows_data);
+        let ids_rc = Rc::new(ids);
+        let total = rows_rc.len();
+        let entity: Entity<Self> = cx.entity();
+        root = root.child(
+            div().flex().flex_col().rounded_lg().bg(rgb(0xffffff)).border_1()
+                .border_color(rgb(0xe2e8f2)).p_3().gap_2()
+                .child(div().flex().px_3().py_2().rounded_md().bg(rgb(0xe8eef7))
+                    .text_sm().font_weight(gpui::FontWeight::BOLD).overflow_hidden()
+                    .children(cols.iter().map(|(name, w)| cell(name.to_string(), *w))))
+                .child(uniform_list("se-list", total, move |range, _window, _cx| {
+                    range.map(|r| {
+                        let row = &rows_rc[r];
+                        let id = ids_rc[r].clone();
+                        let entity = entity.clone();
+                        div().id(SharedString::from(format!("se-row-{r}")))
+                            .flex().items_center().px_3().h(px(32.)).overflow_hidden()
+                            .border_b_1().border_color(rgb(0xeef2f7)).cursor_pointer()
+                            .bg(if id == sel { rgb(0xeaf2fc) }
+                                else if r % 2 == 0 { rgb(0xffffff) }
+                                else { rgb(0xf7fafc) })
+                            .text_sm()
+                            .on_click(move |_, window, cx| {
+                                let id = id.clone();
+                                entity.update(cx, |this, cx| {
+                                    this.se_sel = id;
+                                    cx.notify();
+                                });
+                                window.refresh();
+                            })
+                            .children(row.iter().zip(cols.iter())
+                                .map(|(text, (_, w))| cell(text.clone(), *w)))
+                    }).collect()
+                }).h(px(150.))));
+        match current {
+            None => {
+                root = root.child(div().rounded_lg().bg(rgb(0xffffff)).border_1()
+                    .border_color(rgb(0xe2e8f2)).p_6().flex().justify_center()
+                    .child(div().text_color(rgb(0x5b6b7f)).child(
+                        if total_count == 0 {
+                            "暂无库存单据，点上方「入库 / 出库 / 调拨」新建"
+                        } else {
+                            "没有符合搜索的库存单据，换个关键词试试"
+                        })));
+            }
+            Some(e) => {
+                let id = s(&e, "id");
+                let mut bar = div().flex().items_center().gap_2().flex_wrap()
+                    .child(div().font_weight(gpui::FontWeight::BOLD).child(id.clone()))
+                    .child(div().text_sm().text_color(rgb(0x5b6b7f)).child(format!(
+                        "{} · {} · {}",
+                        purpose_cn(&s(&e, "purpose")), s(&e, "posting_date"),
+                        status_cn(&s(&e, "status")))));
+                let id_detail = id.clone();
+                bar = bar.child(self.bom_btn("se-detail".into(),
+                    "明细/冲销".into(), 0x2563eb, 0xffffff)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.se_detail = Some(id_detail.clone());
+                        this.se_confirm_reverse = false;
+                        this.focus_field = Field::Dead;
+                        this.marked_range = None;
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                    })));
+                let id_xlsx = id.clone();
+                bar = bar.child(self.bom_btn("se-export-xlsx".into(),
+                    "导出选中 Excel".into(), 0xe8eef7, 0x17233a)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.export_stock_entry(&id_xlsx, false);
+                        cx.notify();
+                    })));
+                let id_pdf = id.clone();
+                bar = bar.child(self.bom_btn("se-export-pdf".into(),
+                    "导出选中 PDF".into(), 0xe8eef7, 0x17233a)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.export_stock_entry(&id_pdf, true);
+                        cx.notify();
+                    })));
+                let tpl = template_of(&self.data.raw, "stockentry");
+                let paper_rows = generic_rows_of("stockentry", &e);
+                root = root.child(div().flex().flex_col().gap_2().flex_1()
+                    .overflow_hidden()
+                    .child(bar)
+                    .child(div().id("se-lower").flex_1().overflow_y_scroll()
+                        .flex().flex_col().gap_3()
+                        .child(self.paper_zoom_bar(cx))
+                        .child(div().id("se-paper-wrap").bg(rgb(0xe8edf2))
+                            .rounded_lg().p_4().overflow_x_scroll()
+                            .child(self.render_generic_paper_obj(
+                                &tpl, &e, &paper_rows, false)))));
+            }
+        }
+        root.into_any_element()
     }
     pub(crate) fn export_module_xlsx(&mut self) {
         if !self.perm_ok("export", "导出") { return; }
@@ -3673,7 +5178,7 @@ impl Erp {
                             .bg(rgb(0x2563eb)).text_color(rgb(0xffffff)).cursor_pointer()
                             .text_sm().child("去设备管理")
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.nav = 9;
+                                this.nav = NAV_EQUIP;
                                 this.search.clear();
                                 this.refilter();
                                 window.focus(&this.focus, cx);
@@ -3701,7 +5206,7 @@ impl Erp {
             .child(todo)
             .child(recent)
             .child(div().text_sm().text_color(rgb(0x5b6b7f)).child(format!(
-                "与 Go 版共用数据库 {}。GPUI v0.9.0 全模块可写：主数据/批次/库存单据/BOM/通知单/工单/表单模板，Excel 与 PDF 导出打印、CSV 导入导出、备份恢复、仪表台预警（临期 90 天、设备到期 30 天）。",
+                "与 Go 版共用数据库 {}。GPUI v0.10.0 全模块可写：主数据/批次/库存单据/BOM/通知单/工单/表单模板，Excel 与 PDF 导出打印、CSV 导入导出、备份恢复、仪表台预警（临期 90 天、设备到期 30 天）。",
                 self.data.db_path)))
     }
 }
@@ -3728,8 +5233,8 @@ impl Erp {
         texts[11] = num("info_size", 13.0);
         texts[12] = num("header_size", 13.0);
         texts[13] = num("footer_size", 13.0);
-        texts[14] = num("pad_y", 4.0);
-        texts[15] = num("pad_x", 6.0);
+        texts[14] = fmt_qty(tpl_pad_y(&work));
+        texts[15] = fmt_qty(tpl_pad_x(&work));
         if let Some(cols) = work.get("cols").and_then(|c| c.as_array()) {
             for (i, c) in cols.iter().enumerate() {
                 texts[100 + i] = s(c, "header");
@@ -3889,24 +5394,20 @@ impl Erp {
         }
     }
     /// 工单/库存单据通用纸面（模板预览，字号照模板设置）
+    /// 模板页样张纸面（第一张单据核对版式，正式单据走 render_generic_paper_obj）。
     fn render_generic_paper(&self, tpl: &Value) -> gpui::AnyElement {
         let kind = s(tpl, "kind");
-        let (obj, rows_data): (Value, Vec<Value>) = if kind == "workorder" {
-            let w = rows_of(&self.data.raw, "work_orders").first().cloned()
-                .unwrap_or_else(|| serde_json::json!({
-                    "id": "WO-示例", "production_item": "", "qty": 200,
-                    "produced_qty": 0, "items": []}));
-            let items = wo_items_of(&w);
-            (w, items)
-        } else {
-            let e = rows_of(&self.data.raw, "stock_entries").first().cloned()
-                .unwrap_or_else(|| serde_json::json!({
-                    "id": "STE-示例", "purpose": "Material Receipt",
-                    "posting_date": today_str(), "details": []}));
-            let details = e.get("details").and_then(|d| d.as_array())
-                .cloned().unwrap_or_default();
-            (e, details)
-        };
+        let (obj, rows_data) = generic_sample(&self.data.raw, &kind);
+        self.render_generic_paper_obj(tpl, &obj, &rows_data, true)
+    }
+    /// 工单/库存单据实际单据纸面（选中单据按模板出纸，非样张第一张）；
+    /// guide=true 为模板编辑标尺。行高作最小高，长文本增高不截断。
+    fn render_generic_paper_obj(&self, tpl: &Value, obj: &Value,
+                                rows_data: &[Value], guide: bool)
+        -> gpui::AnyElement {
+        let kind = s(tpl, "kind");
+        let obj = obj.clone();
+        let rows_data: Vec<Value> = rows_data.to_vec();
         let geom = paper_geom(tpl, self.paper_zoom);
         let zoom = geom.zoom;
         // 工单/库存单据字号照模板设置（通知单/BOM 按母版固定，见工具栏说明）
@@ -3915,19 +5416,26 @@ impl Erp {
         let info_fs = tpl_param(tpl, "info_size", 13.0, 8.0, 24.0) as f32 * zoom;
         let head_fs = tpl_param(tpl, "header_size", 13.0, 8.0, 24.0) as f32 * zoom;
         let foot_fs = tpl_param(tpl, "footer_size", 13.0, 8.0, 24.0) as f32 * zoom;
-        let row_h = tpl_param(tpl, "row_height", 30.0, 18.0, 90.0) as f32 * zoom;
-        let pad_x = tpl_param(tpl, "pad_x", 6.0, 0.0, 24.0) as f32 * zoom;
-        let pad_y = tpl_param(tpl, "pad_y", 4.0, 0.0, 20.0) as f32 * zoom;
+        let row_h = tpl_row_min_px(tpl, 30.0) as f32 * zoom;
+        let pad_x = tpl_pad_x(tpl) as f32 * zoom;
+        let pad_y = tpl_pad_y(tpl) as f32 * zoom;
         let lh = tpl_param(tpl, "line_height", 1.5, 1.0, 3.0) as f32;
         let cols = tpl.get("cols").and_then(|c| c.as_array()).cloned().unwrap_or_default();
         let infos = tpl.get("infos").and_then(|c| c.as_array()).cloned().unwrap_or_default();
         let cell = |text: String, w: f32, center: bool, h: f32| {
-            let mut d = div().w(px(w)).flex_none().h(px(h))
+            let mut d = div().w(px(w)).flex_none().min_h(px(h))
                 .px(px(pad_x)).py(px(pad_y)).line_height(px(fs * lh))
                 .flex().items_center().border_r_1().border_color(rgb(0x333333))
-                .whitespace_normal().overflow_hidden();
+                .whitespace_normal();
             if center { d = d.justify_center().text_center(); }
             d.child(text)
+        };
+        let row_h_of = |texts: &[String], ws: &[f32], font_px: f32,
+                        min_h: f32| -> f32 {
+            let cells: Vec<(String, f64)> = texts.iter().cloned()
+                .zip(ws.iter().map(|w| *w as f64)).collect();
+            est_row_h(&cells, font_px as f64, lh as f64,
+                      pad_x as f64, pad_y as f64, min_h as f64) as f32
         };
         let pcts: Vec<f64> = cols.iter().map(|c| fnum(c, "width")).collect();
         let widths = geom.col_widths(&pcts);
@@ -3935,34 +5443,42 @@ impl Erp {
             .flex().flex_col().text_color(rgb(0x111111))
             .text_size(px(fs))
             .child(div().flex().justify_center()
-                .child(div().text_size(px(title_fs))
+                .child(div().text_size(px(title_fs)).text_center()
                     .font_weight(gpui::FontWeight::BOLD).child(s(tpl, "title"))))
             .child(div().flex().flex_wrap().gap_x_6().gap_y_1().py_2()
                 .text_size(px(info_fs))
                 .children(infos.iter().map(|inf| {
-                    div().child(format!("{}：{}", s(inf, "label"),
+                    div().max_w(px(geom.content_w()))
+                        .child(format!("{}：{}", s(inf, "label"),
                         info_val(&self.data.raw, &obj, &s(inf, "field"), Some(inf))))
                 })));
+        let head_h = row_h_of(
+            &cols.iter().map(|c| s(c, "header")).collect::<Vec<_>>(),
+            &widths, head_fs, 36. * zoom);
         let mut head = div().flex().border_1().border_color(rgb(0x333333))
             .text_size(px(head_fs))
             .font_weight(gpui::FontWeight::BOLD);
         for (ci, c) in cols.iter().enumerate() {
-            head = head.child(cell(s(c, "header"), widths[ci], true, 36. * zoom));
+            head = head.child(cell(s(c, "header"), widths[ci], true, head_h));
         }
         paper = paper.child(head);
         if rows_data.is_empty() {
             paper = paper.child(div().py_4().text_color(rgb(0x5b6b7f))
-                .child("暂无单据数据，纸面版式如上（建单后自动带入）"));
+                .child("本单暂无明细行"));
         }
         for (i, r) in rows_data.iter().enumerate() {
+            let texts: Vec<(String, bool)> = cols.iter().map(|c| {
+                let field = s(c, "field");
+                (field_val(&self.data.raw, r, &field, i, Some(c)),
+                 !["item_name", "name"].contains(&field.as_str()))
+            }).collect();
+            let rh = row_h_of(
+                &texts.iter().map(|x| x.0.clone()).collect::<Vec<_>>(),
+                &widths, fs, row_h);
             let mut row = div().flex().border_l_1().border_r_1().border_b_1()
                 .border_color(rgb(0x333333));
-            for (ci, c) in cols.iter().enumerate() {
-                let field = s(c, "field");
-                let center = !["item_name", "name"].contains(&field.as_str());
-                row = row.child(cell(
-                    field_val(&self.data.raw, r, &field, i, Some(c)),
-                    widths[ci], center, row_h));
+            for (ci, (text, center)) in texts.into_iter().enumerate() {
+                row = row.child(cell(text, widths[ci], center, rh));
             }
             paper = paper.child(row);
         }
@@ -3977,11 +5493,12 @@ impl Erp {
                 .child(div().child("制表：")));
         }
         paper = paper.child(div().flex_1())
-            .child(div().flex().justify_between().pt_6()
+            .child(div().flex().justify_between().gap_3().pt_6()
             .text_size(px(foot_fs))
-            .child(div().child(s(tpl, "company")))
-            .child(div().child(format!("表单编号：{}", s(tpl, "form_no")))));
-        paper_shell(&geom, true, paper)
+            .child(div().flex_1().child(s(tpl, "company")))
+            .child(div().flex_none()
+                .child(format!("表单编号：{}", s(tpl, "form_no")))));
+        paper_shell(&geom, guide, paper)
     }
     fn tpl_preview(&self, tpl: &Value) -> gpui::AnyElement {
         match s(tpl, "kind").as_str() {
@@ -4083,9 +5600,15 @@ impl Erp {
                     .child(div().w(px(160.)).flex_none().child(s(t, "title")))
                     .child(div().w(px(150.)).flex_none().child(s(t, "form_no")))
                     .child(div().w(px(190.)).flex_none().child(s(t, "page_size")))
-                    .child(div().child(format!("字号 {} / 行高 {}",
-                        fmt_qty(fnum(t, "font_size")),
-                        fmt_qty(fnum(t, "row_height")))))
+                    .child(div().child(match s(t, "kind").as_str() {
+                        "notice" => format!("字号母版锁定（抬头22/其余10）/ 行高{}",
+                            fmt_qty(fnum(t, "row_height"))),
+                        "bom" => format!("字号母版锁定（标题18/右上8/正文10）/ 行高{}",
+                            fmt_qty(fnum(t, "row_height"))),
+                        _ => format!("字号 {} / 行高 {}",
+                            fmt_qty(fnum(t, "font_size")),
+                            fmt_qty(fnum(t, "row_height"))),
+                    }))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if let Some(t) = templates_or_default(&this.data.raw)
                             .into_iter().find(|x| s(x, "id") == id) {
@@ -4159,15 +5682,49 @@ impl Erp {
                                         });
                     cx.notify();
                     }))))
-            .child(inp(self, 3, "正文字号px", 80., cx))
-            .child(inp(self, 4, "行高px", 80., cx))
+            .children({
+                // 死参数置灰锁定：通知单/BOM 字号按母版，不可编辑（点它进死区，
+                // 绝不写背景搜索框）；工单/库存单据字号照常可编辑。
+                let kind = s(&work, "kind");
+                let mut items: Vec<gpui::AnyElement> = Vec::new();
+                if let Some(note) = tpl_font_lock_note(&kind) {
+                    for (label, val) in tpl_locked_font_values(&kind) {
+                        items.push(div().flex().flex_col().gap_1()
+                            .child(div().text_sm().text_color(rgb(0x9aa8ba))
+                                .child(format!("{label}（锁定）")))
+                            .child(div().id(SharedString::from(
+                                    format!("tpl-locked-{label}")))
+                                .w(px(80.)).h(px(32.)).px_2().flex().items_center()
+                                .rounded_md().bg(rgb(0xf1f5f9))
+                                .text_sm().text_color(rgb(0x9aa8ba))
+                                .child(val.to_string())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.focus_field = Field::Dead;
+                                    this.marked_range = None;
+                                    cx.notify();
+                                })))
+                            .into_any_element());
+                    }
+                    items.push(div().text_sm().text_color(rgb(0x9aa8ba))
+                        .child(note.to_string()).into_any_element());
+                } else {
+                    items.push(inp(self, 3, "正文字号px", 80., cx)
+                        .into_any_element());
+                    items.push(inp(self, 10, "标题字号", 80., cx)
+                        .into_any_element());
+                    items.push(inp(self, 11, "信息栏字号", 90., cx)
+                        .into_any_element());
+                    items.push(inp(self, 12, "表头字号", 80., cx)
+                        .into_any_element());
+                    items.push(inp(self, 13, "页脚字号", 80., cx)
+                        .into_any_element());
+                }
+                items
+            })
+            .child(inp(self, 4, "行高px（最小高）", 110., cx))
             .child(inp(self, 5, "字高倍数", 80., cx))
-            .child(inp(self, 10, "标题字号", 80., cx))
-            .child(inp(self, 11, "信息栏字号", 90., cx))
-            .child(inp(self, 12, "表头字号", 80., cx))
-            .child(inp(self, 13, "页脚字号", 80., cx))
-            .child(inp(self, 14, "格内上下距", 90., cx))
-            .child(inp(self, 15, "格内左右距", 90., cx)));
+            .child(inp(self, 14, "格内上下距（可0）", 110., cx))
+            .child(inp(self, 15, "格内左右距（可0）", 110., cx)));
         bar = bar.child(div().flex().items_end().gap_2().flex_wrap()
             .child(div().font_weight(gpui::FontWeight::BOLD).child("③ 页边距(mm)"))
             .child(inp(self, 6, "上", 70., cx))
@@ -4177,7 +5734,7 @@ impl Erp {
             .child(div().text_sm().text_color(rgb(0x1d4ed8)).child({
                 let (ml, mr, mt, mb) = tpl_margins(&work);
                 let (pw, ph) = page_dims(&s(&work, "page_size"));
-                format!("内容区 {}×{}mm（页 {}×{} − 边距 上{} 下{} 左{} 右{}），下栏蓝虚线为内容区；列宽总和不超 100% 内容区；通知单除抬头22外全10号、BOM 标题18/右上8/正文10 按母版固定，字号设置作用于工单/库存单据纸面",
+                format!("内容区 {}×{}mm（页 {}×{} − 边距 上{} 下{} 左{} 右{}，边距可填 0），下栏蓝虚线为内容区；列宽总和不超 100% 内容区；行高作最小高，长文本预览/Excel/PDF 自动增高不截断",
                     fmt_qty((pw - ml - mr).max(10.0)),
                     fmt_qty((ph - mt - mb).max(10.0)),
                     fmt_qty(pw), fmt_qty(ph),
@@ -4185,9 +5742,8 @@ impl Erp {
             })));
         let mut show_row = div().flex().items_center().gap_2().flex_wrap()
             .child(div().font_weight(gpui::FontWeight::BOLD).child("④ 显示区块"));
-        for (key, label) in [("show_spare", "备品"), ("show_payment", "付款"),
-                             ("show_shipping", "发货"), ("show_freight", "运费"),
-                             ("show_sign", "审核/制表")] {
+        // 只显示本模板真正有效的开关（死开关不显示）
+        for (key, label) in tpl_show_switches(&s(&work, "kind")) {
             let on = work.get(key).and_then(|x| x.as_bool()).unwrap_or(true);
             show_row = show_row.child(self.bom_btn(
                 format!("tpl-show-{key}"),
@@ -4257,7 +5813,7 @@ impl Erp {
                 "数据库：{}（与 Go 版共用，保存前自动备份到 backup/，检测到 Go 版改动先刷新不覆盖）",
                 self.data.db_path)))
             .child(div().text_color(rgb(0x5b6b7f)).child(
-                "GPUI 版 v0.9.0：全模块可写，表单模板编辑、通知单/BOM Excel 导出与 PDF 打印（export/ 目录，PDF 调用系统阅读器打开打印）、CSV 导入导出、备份恢复、仪表台预警、预置补齐。"));
+                "GPUI 版 v0.10.0：工单独立入口、工单/库存单据选中单据纸面与导出、签名图片进 Excel/PDF、模板死参数锁定、长文本增高与分页修复；全模块可写，表单模板编辑、通知单/BOM Excel 导出与 PDF 打印（export/ 目录，PDF 调用系统阅读器打开打印）、CSV 导入导出、备份恢复、仪表台预警、预置补齐。"));
         if !self.notice.is_empty() {
             root = root.child(div().text_sm().text_color(rgb(0x166534))
                 .child(self.notice.clone()));
@@ -4615,7 +6171,7 @@ mod tests_v080a {
         let page = PdfPage { w: 842.0, h: 595.0, ops: vec![PdfOp::Text {
             x: 40.0, y: 60.0, size: 12.0, bold: false, text: text.to_string(),
         }] };
-        let pdf = pdf_serialize(&[page], Some(&font), None);
+        let pdf = pdf_serialize(&[page], Some(&font), &[]);
         assert!(pdf.len() < 500_000, "PDF {} 字节应 <500KB", pdf.len());
         assert!(contains(&pdf, b"QDSEOT+HarmonyOS-Sans"));
         let (old0, cp0) = used[0];
