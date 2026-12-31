@@ -1,6 +1,6 @@
-// 荃鼎制造库存 ERP — Rust + GPUI 原生版 v0.4.0
+// 荃鼎制造库存 ERP — Rust + GPUI 原生版 v0.5.0
 // 与 Go 版共用 qd_erp.db（每集合一张表 k/v JSON 行）。
-// v0.4.0：主数据可写 + 批次/库存单据（入库/出库/调拨/冲销，FEFO/过期/负库存拦截照 Go 版）。
+// v0.5.0：主数据/批次/库存单据可写 + BOM 新建/编辑/定版/升版/复制/子件 BOM/多级展开/纸面（照 Go 版）。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use gpui::{
@@ -220,12 +220,12 @@ fn load_data() -> Data {
     d.modules[4] = Some(Module {
         title: "BOM 物料清单",
         cols: vec![("产品编码", 180.), ("产品名称", 380.), ("版本", 70.), ("状态", 90.), ("默认", 70.), ("子件行数", 90.), ("客户", 180.)],
-        rows: Rc::new(all["boms"].iter().map(|v| row(vec![
+        rows: Rc::new(all["boms"].iter().map(|v| row_key(vec![
             s(v, "item_code"), name_of(&s(v, "item_code")), s(v, "version"), s(v, "status"),
             if v.get("is_default").and_then(|x| x.as_bool()).unwrap_or(false) { "是".into() } else { String::new() },
             v.get("items").and_then(|x| x.as_array()).map(|a| a.len().to_string()).unwrap_or_default(),
             s(v, "customer"),
-        ], !v.get("is_active").and_then(|x| x.as_bool()).unwrap_or(true))).collect()),
+        ], !v.get("is_active").and_then(|x| x.as_bool()).unwrap_or(true), s(v, "id"))).collect()),
     });
     // 生产通知单
     d.modules[5] = Some(Module {
@@ -346,6 +346,10 @@ enum Field {
     Form(usize),
     Se(usize, usize), // 单据行, 0编码 1名称 2数量 3批次 4到期日
     SeRemarks,
+    BomHead(usize), // 0产品编码 1产品名称 2产量基数 3客户
+    BomLine(usize, usize), // BOM行, 0编码 1名称 2用量 3损耗% 4备注
+    BomExplodeQty,
+    BomCopy(usize), // 0编码 1名称
 }
 
 #[derive(Clone, Default)]
@@ -375,6 +379,13 @@ struct Erp {
     se_form: Option<SeFormUi>,
     se_detail: Option<String>,
     se_confirm_reverse: bool,
+    bom_sel_product: String,
+    bom_sel_id: String,
+    bom_form: Option<BomFormUi>,
+    bom_explode: Option<String>,
+    bom_explode_qty: String,
+    bom_copy: Option<BomCopyUi>,
+    bom_confirm: String,
     notice: String,
     logged_in: bool,
     operator: String,
@@ -411,6 +422,13 @@ impl Erp {
             se_form: None,
             se_detail: None,
             se_confirm_reverse: false,
+            bom_sel_product: String::new(),
+            bom_sel_id: String::new(),
+            bom_form: None,
+            bom_explode: None,
+            bom_explode_qty: "1000".into(),
+            bom_copy: None,
+            bom_confirm: String::new(),
             notice: String::new(),
             data,
         }
@@ -452,6 +470,33 @@ impl Erp {
             }
             Field::SeRemarks => match &mut self.se_form {
                 Some(f) => &mut f.remarks,
+                None => &mut self.search,
+            },
+            Field::BomHead(k) => {
+                if self.bom_form.is_none() { return &mut self.search; }
+                let f = self.bom_form.as_mut().unwrap();
+                match k {
+                    0 => &mut f.code_q,
+                    1 => &mut f.name_q,
+                    2 => &mut f.base_qty,
+                    _ => &mut f.customer,
+                }
+            }
+            Field::BomLine(i, k) => {
+                let ok = self.bom_form.as_ref().map(|f| i < f.lines.len()).unwrap_or(false);
+                if !ok { return &mut self.search; }
+                let line = &mut self.bom_form.as_mut().unwrap().lines[i];
+                match k {
+                    0 => &mut line.code_q,
+                    1 => &mut line.name_q,
+                    2 => &mut line.qty,
+                    3 => &mut line.scrap,
+                    _ => &mut line.remark,
+                }
+            }
+            Field::BomExplodeQty => &mut self.bom_explode_qty,
+            Field::BomCopy(k) => match &mut self.bom_copy {
+                Some(c) => if k == 0 { &mut c.code_q } else { &mut c.name_q },
                 None => &mut self.search,
             },
             Field::Se(i, k) => {
@@ -527,6 +572,10 @@ impl Erp {
                     Field::Form(i) => Field::Form(i + 1),
                     Field::Se(i, k) => Field::Se(i, (k + 1).min(4)),
                     Field::SeRemarks => Field::SeRemarks,
+                    Field::BomHead(k) => Field::BomHead((k + 1).min(3)),
+                    Field::BomLine(i, k) => Field::BomLine(i, (k + 1).min(4)),
+                    Field::BomExplodeQty => Field::BomExplodeQty,
+                    Field::BomCopy(k) => Field::BomCopy((k + 1).min(1)),
                 };
             }
             _ => {}
@@ -1571,7 +1620,7 @@ impl Erp {
                     .flex_col()
                     .gap_4()
                     .child(div().text_2xl().font_weight(gpui::FontWeight::BOLD).child("荃鼎制造库存 ERP"))
-                    .child(div().text_sm().text_color(rgb(0x5b6b7f)).child("Rust + GPUI 原生版 v0.4.0"))
+                    .child(div().text_sm().text_color(rgb(0x5b6b7f)).child("Rust + GPUI 原生版 v0.5.0"))
                     .child(self.input_box(Field::Name, "姓名", &self.name_input.clone(), "输入姓名", cx))
                     .child(self.input_box(Field::Password, "登录密码", &self.password_input.clone(), "输入密码", cx))
                     .when(!self.message.is_empty(), |d| {
@@ -1627,7 +1676,7 @@ impl Erp {
                 })),
             )
             .child(div().text_sm().text_color(rgb(0x5b6b7f)).child(format!(
-                "与 Go 版共用数据库 {}：物料/仓库/批次/人员/客户/设备可写，库存单据可入库/出库/调拨/冲销，BOM/通知单下一批。",
+                "与 Go 版共用数据库 {}：物料/仓库/批次/人员/客户/设备可写，库存单据可入库/出库/调拨/冲销，BOM 可新建/编辑/定版/升版/子件展开，生产通知单下一批。",
                 self.data.db_path
             )))
     }
@@ -1817,8 +1866,1551 @@ impl Erp {
             .child(div().text_xl().font_weight(gpui::FontWeight::BOLD).child("模型与设置"))
             .child(div().text_color(rgb(0x5b6b7f)).child(format!("数据库：{}", self.data.db_path)))
             .child(div().text_color(rgb(0x5b6b7f)).child(
-                "GPUI 版 v0.4.0：主数据与批次可新建编辑，库存单据可入库/出库/调拨/冲销（FEFO、过期与负库存拦截照 Go 版），与 Go 版共用同一数据库；保存前自动备份到 backup/，检测到 Go 版改动先刷新不覆盖。BOM/生产通知单写操作下一批，模板与导出仍在 Go 版。",
+                "GPUI 版 v0.5.0：主数据/批次/库存单据可写，BOM 可新建/编辑（定版可直接改）/定版/升版/复制/子件 BOM/多级展开，上下两栏纸面照 BOM.xlsx 版式，与 Go 版共用同一数据库；保存前自动备份到 backup/，检测到 Go 版改动先刷新不覆盖。生产通知单写操作下一批，模板与导出仍在 Go 版。",
             ))
+    }
+}
+
+// ---------- BOM（v0.5.0，逐条对齐 Go 版 main.go / index.html / xlsx.go） ----------
+#[derive(Clone, Default)]
+struct BomLineUi {
+    code_q: String,
+    name_q: String,
+    item_code: String,
+    item_name: String,
+    uom: String,
+    qty: String,
+    scrap: String,
+    source_warehouse: String,
+    remark: String,
+}
+#[derive(Clone)]
+struct BomFormUi {
+    edit_id: Option<String>,
+    revise_of: Option<String>,
+    is_sub: bool,
+    parent: Option<Box<BomFormUi>>,
+    locked_product: bool,
+    heading: String,
+    status_text: String,
+    product_code: String,
+    product_name: String,
+    code_q: String,
+    name_q: String,
+    base_qty: String,
+    customer: String,
+    is_active: bool,
+    is_default: bool,
+    lines: Vec<BomLineUi>,
+    error: String,
+}
+#[derive(Clone)]
+struct BomCopyUi {
+    src_id: String,
+    code_q: String,
+    name_q: String,
+    item_code: String,
+    item_name: String,
+    error: String,
+}
+
+#[derive(Clone, Default)]
+struct BomLineInput {
+    item_code: String,
+    qty: f64,
+    scrap_pct: f64,
+    source_warehouse: String,
+    remark: String,
+}
+#[derive(Clone, Default)]
+struct BomInput {
+    item_code: String,
+    qty: f64,
+    customer: String,
+    description: String,
+    is_active: bool,
+    is_default: bool,
+    lines: Vec<BomLineInput>,
+}
+
+/// 用量输入：小数或分数（1/25 = 0.04，计数单位纸面分数用量可直接录入）。
+fn parse_qty(text: &str) -> Option<f64> {
+    let t = text.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Some((a, b)) = t.split_once('/') {
+        let (a, b) = (a.trim().parse::<f64>().ok()?, b.trim().parse::<f64>().ok()?);
+        if b == 0.0 {
+            return None;
+        }
+        return Some(a / b);
+    }
+    t.parse::<f64>().ok()
+}
+fn fmt_full(n: f64) -> String {
+    if n == n.trunc() && n.abs() < 1e15 {
+        format!("{}", n as i64)
+    } else {
+        format!("{n}")
+    }
+}
+fn json_num(n: f64) -> Value {
+    if n == n.trunc() && n.abs() < 1e15 {
+        serde_json::json!(n as i64)
+    } else {
+        serde_json::json!(n)
+    }
+}
+fn bom_lines_of(bom: &Value) -> Vec<Value> {
+    bom.get("items").and_then(|x| x.as_array()).cloned().unwrap_or_default()
+}
+/// 默认/现行 BOM（Go defaultBOM）：启用中 is_default 优先，否则最后一个启用版。
+fn default_bom(raw: &HashMap<String, Vec<Value>>, item: &str) -> Option<Value> {
+    let mut fallback: Option<Value> = None;
+    for b in rows_of(raw, "boms") {
+        if s(b, "item_code") == item && fbool(b, "is_active") {
+            if fbool(b, "is_default") {
+                return Some(b.clone());
+            }
+            fallback = Some(b.clone());
+        }
+    }
+    fallback
+}
+/// 循环引用（Go bomCycle + 候选 BOM 覆盖自身查找：新建 A→B 而 B→A 时 A 尚不在库中也要拦截）。
+fn bom_cycle(raw: &HashMap<String, Vec<Value>>, candidate: &Value) -> bool {
+    fn walk(raw: &HashMap<String, Vec<Value>>, candidate: &Value, bom: &Value,
+            visiting: &mut Vec<String>) -> bool {
+        let code = s(bom, "item_code");
+        if visiting.contains(&code) {
+            return true;
+        }
+        visiting.push(code.clone());
+        for ln in bom_lines_of(bom) {
+            let lc = s(&ln, "item_code");
+            if lc == code {
+                visiting.pop();
+                return true;
+            }
+            let sub = if lc == s(candidate, "item_code") {
+                Some(candidate.clone())
+            } else {
+                default_bom(raw, &lc)
+            };
+            if let Some(sub) = sub {
+                if walk(raw, candidate, &sub, visiting) {
+                    visiting.pop();
+                    return true;
+                }
+            }
+        }
+        visiting.pop();
+        false
+    }
+    walk(raw, candidate, candidate, &mut Vec::new())
+}
+/// 校验（Go validateBOM）：成品/子件存在、基数与用量 >0、不能含自身、循环引用拦截；
+/// 单位以物料主数据为准回填。同物料允许多行（不去重）。
+fn validate_bom(raw: &HashMap<String, Vec<Value>>, bom: &mut serde_json::Map<String, Value>)
+    -> Result<(), String> {
+    let item_code = bom.get("item_code").and_then(|x| x.as_str()).unwrap_or_default().to_string();
+    let it = find_in(raw, "items", "code", &item_code)
+        .ok_or_else(|| format!("成品物料 {item_code} 不存在"))?.clone();
+    if bom.get("qty").and_then(|x| x.as_f64()).unwrap_or(0.0) <= EPS {
+        return Err("BOM 产量基数必须大于 0".into());
+    }
+    let mut lines = bom.get("items").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+    if lines.is_empty() {
+        return Err("BOM 至少要有一行子件".into());
+    }
+    for (i, ln) in lines.iter_mut().enumerate() {
+        let lc = s(ln, "item_code");
+        let sub = find_in(raw, "items", "code", &lc)
+            .ok_or_else(|| format!("第 {} 行物料 {lc} 不存在", i + 1))?.clone();
+        if lc == item_code {
+            return Err("BOM 不能包含成品自身".into());
+        }
+        if fnum(ln, "qty") <= EPS {
+            return Err(format!("第 {} 行用量必须大于 0", i + 1));
+        }
+        if let Some(o) = ln.as_object_mut() {
+            o.insert("uom".into(), Value::String(s(&sub, "uom")));
+        }
+    }
+    bom.insert("items".into(), Value::Array(lines));
+    bom.insert("uom".into(), Value::String(s(&it, "uom")));
+    if bom_cycle(raw, &Value::Object(bom.clone())) {
+        return Err("BOM 存在循环引用（子件的 BOM 又包含本成品）".into());
+    }
+    Ok(())
+}
+fn bom_input_lines_json(input: &BomInput) -> Vec<Value> {
+    input.lines.iter().map(|ln| {
+        let mut o = serde_json::Map::new();
+        o.insert("item_code".into(), Value::String(ln.item_code.clone()));
+        o.insert("qty".into(), json_num(ln.qty));
+        o.insert("uom".into(), Value::String(String::new()));
+        set_opt(&mut o, "source_warehouse", ln.source_warehouse.trim());
+        if ln.scrap_pct != 0.0 {
+            o.insert("scrap_pct".into(), json_num(ln.scrap_pct));
+        }
+        set_opt(&mut o, "remark", ln.remark.trim());
+        Value::Object(o)
+    }).collect()
+}
+fn bom_to_input(bom: &Value) -> BomInput {
+    BomInput {
+        item_code: s(bom, "item_code"),
+        qty: fnum(bom, "qty"),
+        customer: s(bom, "customer"),
+        description: s(bom, "description"),
+        is_active: fbool(bom, "is_active"),
+        is_default: fbool(bom, "is_default"),
+        lines: bom_lines_of(bom).iter().map(|ln| BomLineInput {
+            item_code: s(ln, "item_code"),
+            qty: fnum(ln, "qty"),
+            scrap_pct: fnum(ln, "scrap_pct"),
+            source_warehouse: s(ln, "source_warehouse"),
+            remark: s(ln, "remark"),
+        }).collect(),
+    }
+}
+/// 新建/编辑/升版（Go apiBOMs save）：
+/// 新建 v1 草稿；升版新版本草稿、旧版留历史；编辑保留 id/产品/版本/状态/创建时间
+/// （定版可直接修改且版本与定版状态不变）；is_default 时清同产品其它默认。
+/// 在克隆上执行，校验失败不落半单。
+fn save_bom(raw: &mut HashMap<String, Vec<Value>>, edit_id: Option<&str>,
+            revise_of: Option<&str>, input: &BomInput) -> Result<String, String> {
+    let mut r = raw.clone();
+    let out = (|| -> Result<String, String> {
+        let mut obj = serde_json::Map::new();
+        let (id, item_code, version, status, created);
+        match edit_id {
+            Some(eid) => {
+                let cur = find_in(&r, "boms", "id", eid)
+                    .ok_or_else(|| format!("BOM {eid} 不存在"))?.clone();
+                id = eid.to_string();
+                item_code = s(&cur, "item_code");
+                version = fnum(&cur, "version") as i64;
+                let st = s(&cur, "status");
+                status = if st.is_empty() { "草稿".into() } else { st };
+                created = s(&cur, "created_at");
+                if input.description.trim().is_empty() {
+                    set_opt(&mut obj, "description", &s(&cur, "description"));
+                }
+            }
+            None => {
+                let mut ver = 1i64;
+                let mut code = input.item_code.clone();
+                if let Some(src) = revise_of {
+                    let old = find_in(&r, "boms", "id", src)
+                        .ok_or_else(|| format!("升版来源 BOM {src} 不存在"))?.clone();
+                    code = s(&old, "item_code");
+                    ver = fnum(&old, "version") as i64 + 1;
+                    if input.description.trim().is_empty() {
+                        set_opt(&mut obj, "description", &s(&old, "description"));
+                    }
+                }
+                item_code = code;
+                version = ver;
+                status = "草稿".into();
+                created = now_str();
+                let mut n = rows_of(&r, "boms").iter()
+                    .filter(|b| s(b, "item_code") == item_code).count() as i64 + 1;
+                loop {
+                    let cand = format!("BOM-{item_code}-{n:03}");
+                    if find_in(&r, "boms", "id", &cand).is_none() {
+                        id = cand;
+                        break;
+                    }
+                    n += 1;
+                }
+            }
+        }
+        obj.insert("id".into(), Value::String(id.clone()));
+        obj.insert("item_code".into(), Value::String(item_code.clone()));
+        obj.insert("qty".into(), json_num(input.qty));
+        obj.insert("is_active".into(), Value::Bool(input.is_active));
+        obj.insert("is_default".into(), Value::Bool(input.is_default));
+        obj.insert("version".into(), serde_json::json!(version));
+        obj.insert("items".into(), Value::Array(bom_input_lines_json(input)));
+        if !input.description.trim().is_empty() {
+            obj.insert("description".into(), Value::String(input.description.trim().into()));
+        }
+        set_opt(&mut obj, "customer", input.customer.trim());
+        obj.insert("status".into(), Value::String(status));
+        obj.insert("created_at".into(), Value::String(created));
+        validate_bom(&r, &mut obj)?;
+        obj.insert("modified_at".into(), Value::String(now_str()));
+        let boms = r.entry("boms".into()).or_default();
+        if input.is_default {
+            for b in boms.iter_mut() {
+                if s(b, "item_code") == item_code && s(b, "id") != id {
+                    if let Some(o) = b.as_object_mut() {
+                        o.insert("is_default".into(), Value::Bool(false));
+                    }
+                }
+            }
+        }
+        match boms.iter().position(|b| s(b, "id") == id) {
+            Some(pos) => boms[pos] = Value::Object(obj),
+            None => boms.push(Value::Object(obj)),
+        }
+        Ok(id)
+    })()?;
+    *raw = r;
+    Ok(out)
+}
+/// 定版（Go finalize）：定版 + 启用 + 现行版，清同产品其它默认。
+fn finalize_bom(raw: &mut HashMap<String, Vec<Value>>, id: &str) -> Result<(), String> {
+    let mut r = raw.clone();
+    let bom = find_in(&r, "boms", "id", id)
+        .ok_or_else(|| format!("BOM {id} 不存在"))?.clone();
+    let item_code = s(&bom, "item_code");
+    for b in r.entry("boms".into()).or_default().iter_mut() {
+        let (bid, bitem) = (s(b, "id"), s(b, "item_code"));
+        if let Some(o) = b.as_object_mut() {
+            if bid == id {
+                o.insert("status".into(), Value::String("定版".into()));
+                o.insert("is_active".into(), Value::Bool(true));
+                o.insert("is_default".into(), Value::Bool(true));
+                o.insert("modified_at".into(), Value::String(now_str()));
+            } else if bitem == item_code {
+                o.insert("is_default".into(), Value::Bool(false));
+            }
+        }
+    }
+    *raw = r;
+    Ok(())
+}
+/// 复制到其它产品（Go copy）：子件行原样复制，新 BOM 草稿 v1，客户/基数/启停/默认沿用源。
+fn copy_bom(raw: &mut HashMap<String, Vec<Value>>, src_id: &str, target: &str)
+    -> Result<String, String> {
+    let src = find_in(raw, "boms", "id", src_id)
+        .ok_or_else(|| format!("BOM {src_id} 不存在"))?.clone();
+    let mut input = bom_to_input(&src);
+    input.item_code = target.to_string();
+    save_bom(raw, None, None, &input)
+}
+/// 删除（Go DELETE）：已被未取消工单使用不能删，可改为停用。
+fn delete_bom(raw: &mut HashMap<String, Vec<Value>>, id: &str) -> Result<(), String> {
+    if find_in(raw, "boms", "id", id).is_none() {
+        return Err(format!("BOM {id} 不存在"));
+    }
+    for wo in rows_of(raw, "work_orders") {
+        if s(wo, "bom_id") == id && s(wo, "status") != "Cancelled" {
+            return Err(format!("BOM {id} 已被工单 {} 使用，不能删除，可改为停用", s(wo, "id")));
+        }
+    }
+    if let Some(boms) = raw.get_mut("boms") {
+        boms.retain(|b| s(b, "id") != id);
+    }
+    Ok(())
+}
+#[allow(dead_code)]
+struct ReqLine {
+    item_code: String,
+    qty: f64,
+    uom: String,
+    source_warehouse: String,
+    level: i64,
+}
+/// 展开需求（Go explodeBOM）：explode=false 直接子件；true 递归到无 BOM 原材料汇总。
+/// 损耗率计入；按物料+源仓库汇总（同物料多行在此合并，纸面仍分行）。
+fn explode_bom(raw: &HashMap<String, Vec<Value>>, bom: &Value, produce_qty: f64,
+               explode: bool) -> Vec<ReqLine> {
+    fn walk(raw: &HashMap<String, Vec<Value>>, bom: &Value, qty: f64, level: i64,
+            explode: bool, path: &mut Vec<String>, agg: &mut Vec<ReqLine>) {
+        let base = fnum(bom, "qty");
+        if base <= EPS {
+            return;
+        }
+        for ln in bom_lines_of(bom) {
+            let code = s(&ln, "item_code");
+            let need = round_p(qty / base * fnum(&ln, "qty")
+                * (1.0 + fnum(&ln, "scrap_pct") / 100.0), 6);
+            let sub = default_bom(raw, &code);
+            if explode {
+                if let Some(sub) = sub {
+                    if !path.contains(&code) {
+                        path.push(code.clone());
+                        walk(raw, &sub, need, level + 1, explode, path, agg);
+                        path.pop();
+                        continue;
+                    }
+                }
+            }
+            let wh = s(&ln, "source_warehouse");
+            if let Some(r) = agg.iter_mut()
+                .find(|r| r.item_code == code && r.source_warehouse == wh) {
+                r.qty = round_p(r.qty + need, 6);
+            } else {
+                let uom = find_in(raw, "items", "code", &code)
+                    .map(|it| s(it, "uom")).unwrap_or_else(|| s(&ln, "uom"));
+                agg.push(ReqLine { item_code: code, qty: need, uom,
+                    source_warehouse: wh, level });
+            }
+        }
+    }
+    let mut agg = Vec::new();
+    walk(raw, bom, produce_qty, 1, explode, &mut vec![s(bom, "item_code")], &mut agg);
+    agg
+}
+struct PaperRow {
+    no: String,
+    code: String,
+    name: String,
+    uom: String,
+    qty_text: String,
+    remark: String,
+    sub: bool,
+}
+/// 单件用量显示（Go xlsx formatUnitQty）：计数单位分数 1/25，米等计量单位小数。
+fn format_unit_qty(q: f64, uom: &str) -> String {
+    if q > 0.0 && q < 1.0 && ["PCS", "个", "张", "片", "条"].contains(&uom) {
+        let n = 1.0 / q;
+        if (n - n.round()).abs() < 1e-9 && n >= 2.0 && n <= 100000.0 {
+            return format!("1/{}", n.round() as i64);
+        }
+    }
+    let t = format!("{q:.6}");
+    t.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+/// 纸面行（Go bomPaperRows）：直接子件 1、2、3…，子件默认 BOM 展开 x.1、x.2 备注「子件」，
+/// 用量按比例换算（不含损耗，同 Go 纸面口径）。
+fn bom_paper_rows(raw: &HashMap<String, Vec<Value>>, bom: &Value) -> Vec<PaperRow> {
+    let mut rows = Vec::new();
+    let base = fnum(bom, "qty");
+    let base = if base <= EPS { 1.0 } else { base };
+    for (i, ln) in bom_lines_of(bom).iter().enumerate() {
+        let code = s(ln, "item_code");
+        let it = find_in(raw, "items", "code", &code);
+        let name = it.map(|v| s(v, "name")).filter(|n| !n.is_empty()).unwrap_or_else(|| code.clone());
+        let uom = it.map(|v| s(v, "uom")).filter(|u| !u.is_empty()).unwrap_or_else(|| s(ln, "uom"));
+        let unit_qty = fnum(ln, "qty") / base;
+        rows.push(PaperRow { no: format!("{}", i + 1), code: code.clone(), name, uom: uom.clone(),
+            qty_text: format_unit_qty(unit_qty, &uom), remark: s(ln, "remark"), sub: false });
+        if let Some(sub) = default_bom(raw, &code) {
+            if s(&sub, "id") != s(bom, "id") {
+                let sub_base = fnum(&sub, "qty");
+                let sub_base = if sub_base <= EPS { 1.0 } else { sub_base };
+                for (j, sl) in bom_lines_of(&sub).iter().enumerate() {
+                    let scode = s(sl, "item_code");
+                    let sit = find_in(raw, "items", "code", &scode);
+                    let sname = sit.map(|v| s(v, "name")).filter(|n| !n.is_empty())
+                        .unwrap_or_else(|| scode.clone());
+                    let suom = sit.map(|v| s(v, "uom")).filter(|u| !u.is_empty())
+                        .unwrap_or_else(|| s(sl, "uom"));
+                    let remark = s(sl, "remark");
+                    rows.push(PaperRow { no: format!("{}.{}", i + 1, j + 1), code: scode,
+                        name: sname, uom: suom.clone(),
+                        qty_text: format_unit_qty(unit_qty * fnum(sl, "qty") / sub_base, &suom),
+                        remark: if remark.is_empty() { "子件".into() } else { remark },
+                        sub: true });
+                }
+            }
+        }
+    }
+    rows
+}
+
+impl Erp {
+    fn item_of(&self, code: &str) -> Option<Value> {
+        find_in(&self.data.raw, "items", "code", code).cloned()
+    }
+    fn bom_perm_ok(&mut self) -> bool {
+        if self.has_perm("boms") {
+            true
+        } else {
+            self.notice = format!("操作人 {} 没有 BOM 权限，请在基础信息-人员里开通", self.operator);
+            false
+        }
+    }
+    /// 产品清单（Go index productList）：成品/半成品或已有 BOM 的物料，101 成品靠前。
+    fn bom_products(&self) -> Vec<Value> {
+        let has_bom: Vec<String> = rows_of(&self.data.raw, "boms").iter()
+            .map(|b| s(b, "item_code")).collect();
+        let mut out: Vec<Value> = rows_of(&self.data.raw, "items").iter()
+            .filter(|v| !fbool(v, "disabled")
+                && (s(v, "group") == "成品" || s(v, "group") == "半成品"
+                    || has_bom.contains(&s(v, "code"))))
+            .cloned().collect();
+        let rank = |v: &Value| if s(v, "category").starts_with("101") && s(v, "group") == "成品" {
+            2
+        } else if s(v, "group") == "成品" { 1 } else { 0 };
+        out.sort_by(|a, b| rank(b).cmp(&rank(a)).then(s(a, "code").cmp(&s(b, "code"))));
+        out
+    }
+    fn bom_versions(&self, product: &str) -> Vec<Value> {
+        let mut out: Vec<Value> = rows_of(&self.data.raw, "boms").iter()
+            .filter(|b| s(b, "item_code") == product).cloned().collect();
+        out.sort_by(|a, b| (fnum(b, "version") as i64).cmp(&(fnum(a, "version") as i64)));
+        out
+    }
+    fn ensure_bom_selection(&mut self) {
+        let products = self.bom_products();
+        if self.bom_sel_product.is_empty()
+            || self.item_of(&self.bom_sel_product).is_none() {
+            let first = products.iter().find(|p| s(p, "code") == "GP202M-PC")
+                .or_else(|| products.first());
+            self.bom_sel_product = first.map(|p| s(p, "code")).unwrap_or_default();
+            self.bom_sel_id = default_bom(&self.data.raw, &self.bom_sel_product)
+                .map(|b| s(&b, "id")).unwrap_or_default();
+        }
+        let versions = self.bom_versions(&self.bom_sel_product);
+        if !versions.iter().any(|b| s(b, "id") == self.bom_sel_id) {
+            self.bom_sel_id = default_bom(&self.data.raw, &self.bom_sel_product)
+                .map(|b| s(&b, "id")).unwrap_or_default();
+        }
+    }
+    fn current_bom(&self) -> Option<Value> {
+        self.bom_versions(&self.bom_sel_product).into_iter()
+            .find(|b| s(b, "id") == self.bom_sel_id)
+            .or_else(|| default_bom(&self.data.raw, &self.bom_sel_product))
+    }
+    /// 保存并刷新；EXTERNAL_CHANGED 时已刷新数据并提示（并发检测/每日备份在 save_data）。
+    fn persist_bom(&mut self, raw: HashMap<String, Vec<Value>>) -> Result<(), String> {
+        let counters = self.data.counters.clone();
+        match save_data(&self.data, &raw, &counters) {
+            Ok(_) => {
+                self.data = load_data();
+                self.refilter();
+                Ok(())
+            }
+            Err(e) if e == "EXTERNAL_CHANGED" => {
+                self.data = load_data();
+                self.refilter();
+                self.notice = "数据已被 Go 版/其他程序更新，已刷新最新数据，请重新操作（未覆盖对方数据）".into();
+                Err(e)
+            }
+            Err(e) => Err(e),
+        }
+    }
+    fn bom_line_ui(&self, ln: &Value) -> BomLineUi {
+        let code = s(ln, "item_code");
+        let it = self.item_of(&code);
+        BomLineUi {
+            code_q: code.clone(),
+            name_q: it.as_ref().map(|v| s(v, "name")).unwrap_or_default(),
+            item_code: code,
+            item_name: it.as_ref().map(|v| s(v, "name")).unwrap_or_default(),
+            uom: it.as_ref().map(|v| s(v, "uom"))
+                .filter(|u| !u.is_empty()).unwrap_or_else(|| s(ln, "uom")),
+            qty: fmt_full(fnum(ln, "qty")),
+            scrap: fmt_full(fnum(ln, "scrap_pct")),
+            source_warehouse: s(ln, "source_warehouse"),
+            remark: s(ln, "remark"),
+        }
+    }
+    fn open_bom_new(&mut self, preset: &str) {
+        if !self.bom_perm_ok() { return; }
+        let it = if preset.is_empty() { None } else { self.item_of(preset) };
+        self.bom_form = Some(BomFormUi {
+            edit_id: None, revise_of: None, is_sub: false, parent: None,
+            locked_product: !preset.is_empty(),
+            heading: "新建 BOM".into(), status_text: "新版本 v1.0 · 草稿".into(),
+            product_code: preset.into(),
+            product_name: it.as_ref().map(|v| s(v, "name")).unwrap_or_default(),
+            code_q: preset.into(),
+            name_q: it.as_ref().map(|v| s(v, "name")).unwrap_or_default(),
+            base_qty: "1".into(), customer: String::new(),
+            is_active: true, is_default: true,
+            lines: vec![BomLineUi { qty: "1".into(), scrap: "0".into(), ..Default::default() }],
+            error: String::new(),
+        });
+        self.focus_field = if preset.is_empty() { Field::BomHead(0) } else { Field::BomLine(0, 0) };
+        self.marked_range = None;
+    }
+    fn open_bom_edit(&mut self, id: &str, revise: bool) {
+        if !self.bom_perm_ok() { return; }
+        let Some(bom) = find_in(&self.data.raw, "boms", "id", id).cloned() else { return };
+        let code = s(&bom, "item_code");
+        let it = self.item_of(&code);
+        let version = fnum(&bom, "version") as i64;
+        let status = s(&bom, "status");
+        let mut lines: Vec<BomLineUi> = bom_lines_of(&bom).iter()
+            .map(|ln| self.bom_line_ui(ln)).collect();
+        if lines.is_empty() {
+            lines.push(BomLineUi { qty: "1".into(), scrap: "0".into(), ..Default::default() });
+        }
+        self.bom_form = Some(BomFormUi {
+            edit_id: if revise { None } else { Some(id.into()) },
+            revise_of: if revise { Some(id.into()) } else { None },
+            is_sub: false, parent: None, locked_product: true,
+            heading: if revise { "BOM 升版（新版本草稿）".into() } else { "修改 BOM".into() },
+            status_text: if revise {
+                format!("由 v{version}.0 升版为 v{}.0 草稿，旧版保留历史，定版后成为现行版", version + 1)
+            } else if status == "定版" {
+                format!("v{version}.0 · 定版（可直接修改，版本与定版状态不变）")
+            } else {
+                format!("v{version}.0 · {}", if status.is_empty() { "草稿" } else { &status })
+            },
+            product_code: code.clone(),
+            product_name: it.as_ref().map(|v| s(v, "name")).unwrap_or_default(),
+            code_q: code,
+            name_q: it.as_ref().map(|v| s(v, "name")).unwrap_or_default(),
+            base_qty: fmt_full(fnum(&bom, "qty")),
+            customer: s(&bom, "customer"),
+            is_active: fbool(&bom, "is_active"),
+            // 升版草稿默认不抢现行版，定版时自动成为现行版（可手动改是）
+            is_default: if revise { false } else { fbool(&bom, "is_default") },
+            lines,
+            error: String::new(),
+        });
+        self.focus_field = Field::BomLine(0, 0);
+        self.marked_range = None;
+    }
+    /// 子件 BOM：为该行物料单独建/改，保存后回到上级 BOM（纸面 x.1/x.2 展开，后续 BOM 直接调用）。
+    fn open_sub_bom(&mut self, line_idx: usize) {
+        if !self.bom_perm_ok() { return; }
+        let Some(parent) = self.bom_form.clone() else { return };
+        let Some(line) = parent.lines.get(line_idx) else { return };
+        let code = if !line.item_code.is_empty() {
+            line.item_code.clone()
+        } else {
+            line.code_q.trim().to_string()
+        };
+        if code.is_empty() || self.item_of(&code).is_none() {
+            if let Some(f) = &mut self.bom_form {
+                f.error = "先选定该行物料，再建它的子件 BOM".into();
+            }
+            return;
+        }
+        let sub = default_bom(&self.data.raw, &code);
+        match sub {
+            Some(bom) => {
+                let id = s(&bom, "id");
+                self.open_bom_edit(&id, false);
+            }
+            None => self.open_bom_new(&code),
+        }
+        if let Some(f) = &mut self.bom_form {
+            f.is_sub = true;
+            f.parent = Some(Box::new(parent));
+            f.heading = format!("子件 BOM · {}", f.heading);
+            f.status_text = format!("{} · 保存后回到上级 BOM，纸面按主件序号展开为 x.1、x.2…备注「子件」",
+                f.status_text);
+        }
+    }
+    fn submit_bom_form(&mut self) {
+        let Some(form) = self.bom_form.clone() else { return };
+        let product = if !form.product_code.is_empty() {
+            form.product_code.clone()
+        } else {
+            form.code_q.trim().to_string()
+        };
+        if product.is_empty() {
+            if let Some(f) = &mut self.bom_form { f.error = "请先点选成品物料（编码或名称搜索）".into(); }
+            return;
+        }
+        let Some(base_qty) = parse_qty(&form.base_qty) else {
+            if let Some(f) = &mut self.bom_form { f.error = "产量基数请输入数字".into(); }
+            return;
+        };
+        let mut lines = Vec::new();
+        for (i, l) in form.lines.iter().enumerate() {
+            let code = if !l.item_code.is_empty() {
+                l.item_code.clone()
+            } else {
+                l.code_q.trim().to_string()
+            };
+            if code.is_empty() {
+                if let Some(f) = &mut self.bom_form {
+                    f.error = format!("第{}行请先点选物料", i + 1);
+                }
+                return;
+            }
+            let Some(qty) = parse_qty(&l.qty) else {
+                if let Some(f) = &mut self.bom_form {
+                    f.error = format!("第{}行用量请输入数字或分数（如 1/25）", i + 1);
+                }
+                return;
+            };
+            let scrap = if l.scrap.trim().is_empty() { 0.0 } else {
+                match parse_qty(&l.scrap) {
+                    Some(v) => v,
+                    None => {
+                        if let Some(f) = &mut self.bom_form {
+                            f.error = format!("第{}行损耗率请输入数字", i + 1);
+                        }
+                        return;
+                    }
+                }
+            };
+            lines.push(BomLineInput { item_code: code, qty, scrap_pct: scrap,
+                source_warehouse: l.source_warehouse.clone(), remark: l.remark.clone() });
+        }
+        let input = BomInput { item_code: product.clone(), qty: base_qty,
+            customer: form.customer.clone(), description: String::new(),
+            is_active: form.is_active, is_default: form.is_default, lines };
+        let mut raw = self.data.raw.clone();
+        match save_bom(&mut raw, form.edit_id.as_deref(), form.revise_of.as_deref(), &input) {
+            Err(e) => {
+                if let Some(f) = &mut self.bom_form { f.error = e; }
+            }
+            Ok(id) => match self.persist_bom(raw) {
+                Ok(()) => {
+                    if form.is_sub {
+                        self.bom_form = form.parent.map(|p| *p);
+                        self.notice = format!("子件 BOM {id} 已保存，已回到上级 BOM（纸面将展开子件行）");
+                    } else {
+                        self.bom_form = None;
+                        self.focus_field = Field::Search;
+                        self.bom_sel_product = product;
+                        self.bom_sel_id = id.clone();
+                        self.bom_confirm.clear();
+                        self.notice = if form.revise_of.is_some() {
+                            format!("新版本 {id} 已保存（草稿），定版后成为现行版")
+                        } else {
+                            format!("BOM {id} 已保存")
+                        };
+                    }
+                }
+                Err(e) if e == "EXTERNAL_CHANGED" => {
+                    self.bom_form = None;
+                    self.focus_field = Field::Search;
+                }
+                Err(e) => {
+                    if let Some(f) = &mut self.bom_form { f.error = e; }
+                }
+            },
+        }
+    }
+    fn bom_finalize_action(&mut self, id: &str) {
+        if !self.bom_perm_ok() { return; }
+        let mut raw = self.data.raw.clone();
+        match finalize_bom(&mut raw, id) {
+            Err(e) => self.notice = e,
+            Ok(()) => match self.persist_bom(raw) {
+                Ok(()) => {
+                    self.bom_sel_id = id.into();
+                    self.bom_confirm.clear();
+                    self.notice = format!("BOM {id} 已定版，为现行版");
+                }
+                Err(e) if e == "EXTERNAL_CHANGED" => { self.bom_confirm.clear(); }
+                Err(e) => self.notice = e,
+            },
+        }
+    }
+    fn bom_toggle_active(&mut self, id: &str) {
+        if !self.bom_perm_ok() { return; }
+        let Some(bom) = find_in(&self.data.raw, "boms", "id", id).cloned() else { return };
+        let mut input = bom_to_input(&bom);
+        input.is_active = !input.is_active;
+        let now_active = input.is_active;
+        let mut raw = self.data.raw.clone();
+        match save_bom(&mut raw, Some(id), None, &input) {
+            Err(e) => self.notice = e,
+            Ok(_) => match self.persist_bom(raw) {
+                Ok(()) => {
+                    self.bom_sel_id = id.into();
+                    self.notice = format!("BOM {id} 已{}", if now_active { "启用" } else { "停用" });
+                }
+                Err(e) if e == "EXTERNAL_CHANGED" => {}
+                Err(e) => self.notice = e,
+            },
+        }
+    }
+    fn bom_delete_action(&mut self, id: &str) {
+        if !self.bom_perm_ok() { return; }
+        let mut raw = self.data.raw.clone();
+        match delete_bom(&mut raw, id) {
+            Err(e) => { self.notice = e; self.bom_confirm.clear(); }
+            Ok(()) => match self.persist_bom(raw) {
+                Ok(()) => {
+                    self.bom_sel_id = default_bom(&self.data.raw, &self.bom_sel_product)
+                        .map(|b| s(&b, "id")).unwrap_or_default();
+                    self.bom_confirm.clear();
+                    self.notice = format!("BOM {id} 已删除");
+                }
+                Err(e) if e == "EXTERNAL_CHANGED" => { self.bom_confirm.clear(); }
+                Err(e) => self.notice = e,
+            },
+        }
+    }
+    fn submit_bom_copy(&mut self) {
+        let Some(copy) = self.bom_copy.clone() else { return };
+        if !self.bom_perm_ok() { return; }
+        let target = if !copy.item_code.is_empty() {
+            copy.item_code.clone()
+        } else {
+            copy.code_q.trim().to_string()
+        };
+        if target.is_empty() {
+            if let Some(c) = &mut self.bom_copy { c.error = "请先点选目标产品".into(); }
+            return;
+        }
+        let mut raw = self.data.raw.clone();
+        match copy_bom(&mut raw, &copy.src_id, &target) {
+            Err(e) => {
+                if let Some(c) = &mut self.bom_copy { c.error = e; }
+            }
+            Ok(id) => match self.persist_bom(raw) {
+                Ok(()) => {
+                    self.bom_copy = None;
+                    self.focus_field = Field::Search;
+                    self.bom_sel_product = target.clone();
+                    self.bom_sel_id = id.clone();
+                    self.notice = format!("BOM 已复制到 {target}（{id}，草稿 v1.0）");
+                }
+                Err(e) if e == "EXTERNAL_CHANGED" => {
+                    self.bom_copy = None;
+                    self.focus_field = Field::Search;
+                }
+                Err(e) => {
+                    if let Some(c) = &mut self.bom_copy { c.error = e; }
+                }
+            },
+        }
+    }
+}
+
+impl Erp {
+    fn bom_btn(&self, id: String, label: String, bg: u32, fg: u32) -> gpui::Stateful<gpui::Div> {
+        div().id(SharedString::from(id)).px_3().py_1().rounded_md().bg(rgb(bg))
+            .text_color(rgb(fg)).text_sm().cursor_pointer().flex_none()
+            .child(label)
+    }
+    /// 选料下拉匹配：编码/名称分两栏，当前输入栏片段即时筛选（同库存单据选料）。
+    fn picker_matches(&self, field_code: Field, field_name: Field, code_q: &str,
+                      name_q: &str, item_code: &str, item_name: &str) -> Option<Vec<Value>> {
+        let by_code = self.focus_field == field_code
+            && !code_q.trim().is_empty() && item_code != code_q.trim();
+        let by_name = self.focus_field == field_name
+            && !name_q.trim().is_empty() && item_name != name_q.trim();
+        if !by_code && !by_name {
+            return None;
+        }
+        let q = if by_code { code_q.trim().to_lowercase() } else { name_q.trim().to_lowercase() };
+        Some(rows_of(&self.data.raw, "items").iter()
+            .filter(|v| !fbool(v, "disabled"))
+            .filter(|v| if by_code {
+                s(v, "code").to_lowercase().contains(&q)
+            } else {
+                s(v, "name").to_lowercase().contains(&q)
+            })
+            .take(8).cloned().collect())
+    }
+    fn picker_dropdown(&self, id_prefix: &str, matches: &[Value],
+                       cx: &mut Context<Self>,
+                       on_pick: impl Fn(&mut Self, String, String, String, &mut Window, &mut Context<Self>) + 'static)
+        -> gpui::AnyElement {
+        let on_pick = Rc::new(on_pick);
+        let mut dd = div().ml(px(8.)).w(px(640.)).rounded_md().border_1()
+            .border_color(rgb(0xd4dce6)).bg(rgb(0xffffff)).flex().flex_col().shadow_md();
+        if matches.is_empty() {
+            dd = dd.child(div().px_3().py_2().text_sm().text_color(rgb(0x9aa8ba))
+                .child("无匹配物料，换个片段试试"));
+        }
+        for (j, v) in matches.iter().enumerate() {
+            let (code, name, uom) = (s(v, "code"), s(v, "name"), s(v, "uom"));
+            let on_pick = on_pick.clone();
+            dd = dd.child(
+                div().id(SharedString::from(format!("{id_prefix}-{j}")))
+                    .flex().gap_2().px_3().py_2().cursor_pointer().text_sm()
+                    .hover(|d| d.bg(rgb(0xeef4ff)))
+                    .child(div().w(px(190.)).flex_none().whitespace_nowrap()
+                        .overflow_hidden().text_ellipsis().child(code.clone()))
+                    .child(div().flex_1().whitespace_nowrap().overflow_hidden()
+                        .text_ellipsis().child(name.clone()))
+                    .child(div().w(px(56.)).flex_none().child(uom.clone()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        on_pick(this, code.clone(), name.clone(), uom.clone(), window, cx);
+                        cx.notify();
+                    })));
+        }
+        let _ = cx;
+        dd.into_any_element()
+    }
+
+    fn render_bom_form(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let Some(form) = self.bom_form.clone() else { return div().into_any_element() };
+        let whs = self.usable_warehouses();
+        let customers = self.distinct("customers", "name");
+        let mut panel = div()
+            .w(px(1080.)).max_h(px(760.)).p_5().rounded_lg().bg(rgb(0xffffff)).shadow_lg()
+            .flex().flex_col().gap_3().overflow_hidden()
+            .child(div().text_lg().font_weight(gpui::FontWeight::BOLD).child(form.heading.clone()))
+            .child(div().text_sm().text_color(rgb(0x5b6b7f)).child(format!(
+                "{} · 物料编码/名称输入片段即时筛选点选带出单位；每行可点「＋子件」给该物料单独建子件 BOM；用量可填分数如 1/25；同物料允许多行。",
+                form.status_text)));
+        // 表头：产品双栏选料 / 产量基数 / 客户下拉 / 状态 / 现行版
+        let mut head = div().flex().gap_2().items_center()
+            .child(div().w(px(70.)).flex_none().text_sm().text_color(rgb(0x5b6b7f)).child("成品物料 *"));
+        if form.locked_product {
+            head = head
+                .child(div().w(px(190.)).flex_none().h(px(32.)).px_2().flex().items_center()
+                    .rounded_md().bg(rgb(0xf1f5f9)).text_sm()
+                    .child(div().whitespace_nowrap().overflow_hidden().text_ellipsis()
+                        .child(form.product_code.clone())))
+                .child(div().w(px(250.)).flex_none().h(px(32.)).px_2().flex().items_center()
+                    .rounded_md().bg(rgb(0xf1f5f9)).text_sm()
+                    .child(div().whitespace_nowrap().overflow_hidden().text_ellipsis()
+                        .child(form.product_name.clone())));
+        } else {
+            head = head
+                .child(self.se_input(Field::BomHead(0), &form.code_q, "输入编码片段", 190., cx))
+                .child(self.se_input(Field::BomHead(1), &form.name_q, "输入名称片段", 250., cx));
+        }
+        head = head
+            .child(div().text_sm().text_color(rgb(0x5b6b7f)).child("产量基数"))
+            .child(self.se_input(Field::BomHead(2), &form.base_qty, "1", 64., cx))
+            .child(div().text_sm().text_color(rgb(0x5b6b7f)).child("客户"))
+            .child(self.se_input(Field::BomHead(3), &form.customer, "客户名称", 150., cx))
+            .child(div().id("bom-customer-pick").w(px(32.)).flex_none().h(px(32.))
+                .flex().items_center().justify_center().rounded_md().bg(rgb(0xe8eef7))
+                .cursor_pointer().child("▾")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let mut opts = vec![String::new()];
+                    opts.extend(customers.clone());
+                    if let Some(f) = &mut this.bom_form {
+                        if !f.customer.is_empty() && !opts.contains(&f.customer) {
+                            opts.push(f.customer.clone());
+                        }
+                        let pos = opts.iter().position(|o| o == &f.customer)
+                            .map(|p| (p + 1) % opts.len()).unwrap_or(0);
+                        f.customer = opts[pos].clone();
+                    }
+                    cx.notify();
+                })))
+            .child(self.bom_btn("bom-active".into(),
+                format!("状态：{}", if form.is_active { "启用" } else { "停用" }),
+                if form.is_active { 0xdcfce7 } else { 0xfee2e2 }, 0x17233a)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(f) = &mut this.bom_form { f.is_active = !f.is_active; }
+                    cx.notify();
+                })))
+            .child(self.bom_btn("bom-default".into(),
+                format!("现行版：{}", if form.is_default { "是" } else { "否" }),
+                if form.is_default { 0xdbeafe } else { 0xe8eef7 }, 0x17233a)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(f) = &mut this.bom_form { f.is_default = !f.is_default; }
+                    cx.notify();
+                })));
+        panel = panel.child(head);
+        if !form.locked_product {
+            if let Some(matches) = self.picker_matches(Field::BomHead(0), Field::BomHead(1),
+                &form.code_q, &form.name_q, &form.product_code, &form.product_name) {
+                panel = panel.child(self.picker_dropdown("bom-prod-pick", &matches, cx,
+                    |this, code, name, _uom, window, cx| {
+                        if let Some(f) = &mut this.bom_form {
+                            f.product_code = code.clone();
+                            f.product_name = name.clone();
+                            f.code_q = code;
+                            f.name_q = name;
+                        }
+                        this.focus_field = Field::BomLine(0, 0);
+                        window.focus(&this.focus, cx);
+                    }));
+            }
+        }
+        panel = panel.child(div().flex().gap_2().text_sm()
+            .font_weight(gpui::FontWeight::BOLD).text_color(rgb(0x5b6b7f))
+            .child(div().w(px(190.)).flex_none().child("物料编码"))
+            .child(div().w(px(250.)).flex_none().child("物料名称"))
+            .child(div().w(px(56.)).flex_none().child("单位"))
+            .child(div().w(px(84.)).flex_none().child("用量"))
+            .child(div().w(px(64.)).flex_none().child("损耗%"))
+            .child(div().w(px(118.)).flex_none().child("默认源仓库"))
+            .child(div().w(px(140.)).flex_none().child("备注")));
+        let mut lines_div = div().id("bom-lines").flex().flex_col().gap_2()
+            .max_h(px(400.)).overflow_y_scroll();
+        for (i, l) in form.lines.iter().enumerate() {
+            let sub_count = if l.item_code.is_empty() {
+                None
+            } else {
+                default_bom(&self.data.raw, &l.item_code)
+                    .map(|b| bom_lines_of(&b).len())
+            };
+            let mut wh_opts = vec![String::new()];
+            wh_opts.extend(whs.clone());
+            if !l.source_warehouse.is_empty() && !wh_opts.contains(&l.source_warehouse) {
+                wh_opts.push(l.source_warehouse.clone());
+            }
+            let wh_label = if l.source_warehouse.is_empty() {
+                "（工单源仓库）".to_string()
+            } else {
+                l.source_warehouse.clone()
+            };
+            let row = div().flex().gap_2().items_center()
+                .child(self.se_input(Field::BomLine(i, 0), &l.code_q, "输入编码片段", 190., cx))
+                .child(self.se_input(Field::BomLine(i, 1), &l.name_q, "输入名称片段", 250., cx))
+                .child(div().w(px(56.)).flex_none().text_sm().child(
+                    if l.uom.is_empty() { "—".to_string() } else { l.uom.clone() }))
+                .child(self.se_input(Field::BomLine(i, 2), &l.qty, "用量", 84., cx))
+                .child(self.se_input(Field::BomLine(i, 3), &l.scrap, "0", 64., cx))
+                .child(div().id(SharedString::from(format!("bom-wh-{i}")))
+                    .w(px(118.)).flex_none().h(px(32.)).px_2().flex().items_center()
+                    .rounded_md().border_1().border_color(rgb(0xd4dce6)).bg(rgb(0xf7fafc))
+                    .text_sm().cursor_pointer()
+                    .child(div().whitespace_nowrap().overflow_hidden().text_ellipsis()
+                        .child(format!("{wh_label} ▾")))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(f) = &mut this.bom_form {
+                            if let Some(line) = f.lines.get_mut(i) {
+                                let pos = wh_opts.iter().position(|w| w == &line.source_warehouse)
+                                    .map(|p| (p + 1) % wh_opts.len()).unwrap_or(0);
+                                line.source_warehouse = wh_opts[pos].clone();
+                            }
+                        }
+                        cx.notify();
+                    })))
+                .child(self.se_input(Field::BomLine(i, 4), &l.remark, "备注", 140., cx))
+                .child(self.bom_btn(format!("bom-sub-{i}"),
+                    match sub_count { Some(n) => format!("＋子件({n})"), None => "＋子件".into() },
+                    0xe8eef7, 0x17233a)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_sub_bom(i);
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                    })))
+                .child(self.bom_btn(format!("bom-del-{i}"), "删行".into(), 0xfee2e2, 0xb91c1c)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(f) = &mut this.bom_form {
+                            if f.lines.len() > 1 { f.lines.remove(i); }
+                        }
+                        cx.notify();
+                    })));
+            lines_div = lines_div.child(row);
+            if let Some(matches) = self.picker_matches(Field::BomLine(i, 0), Field::BomLine(i, 1),
+                &l.code_q, &l.name_q, &l.item_code, &l.item_name) {
+                lines_div = lines_div.child(self.picker_dropdown(
+                    &format!("bom-pick-{i}"), &matches, cx,
+                    move |this, code, name, uom, window, cx| {
+                        if let Some(f) = &mut this.bom_form {
+                            if let Some(line) = f.lines.get_mut(i) {
+                                line.item_code = code.clone();
+                                line.item_name = name.clone();
+                                line.uom = uom;
+                                line.code_q = code;
+                                line.name_q = name;
+                            }
+                        }
+                        this.focus_field = Field::BomLine(i, 2);
+                        window.focus(&this.focus, cx);
+                    }));
+            }
+        }
+        panel = panel.child(lines_div);
+        panel = panel.child(div().flex().gap_3().items_center()
+            .child(self.bom_btn("bom-add-line".into(), "＋ 添加子件".into(), 0xe8eef7, 0x17233a)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(f) = &mut this.bom_form {
+                        f.lines.push(BomLineUi { qty: "1".into(), scrap: "0".into(),
+                            ..Default::default() });
+                    }
+                    cx.notify();
+                })))
+            .child(div().text_sm().text_color(rgb(0x5b6b7f)).child(format!(
+                "共 {} 行子件 · 用量为每产量基数的用量，纸面单件用量=用量÷基数", form.lines.len()))));
+        if !form.error.is_empty() {
+            panel = panel.child(div().text_sm().text_color(rgb(0xdc2626)).child(form.error.clone()));
+        }
+        panel = panel.child(div().flex().gap_2().justify_end()
+            .child(self.bom_btn("bom-cancel".into(),
+                if form.is_sub { "返回上级 BOM".into() } else { "取消".into() },
+                0xe8eef7, 0x17233a)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let parent = this.bom_form.as_mut().and_then(|f| f.parent.take());
+                    match parent {
+                        Some(p) => this.bom_form = Some(*p),
+                        None => {
+                            this.bom_form = None;
+                            this.focus_field = Field::Search;
+                        }
+                    }
+                    cx.notify();
+                })))
+            .child(self.bom_btn("bom-save".into(),
+                if form.revise_of.is_some() { "保存新版本".into() } else { "保存 BOM".into() },
+                0x2563eb, 0xffffff)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.submit_bom_form();
+                    cx.notify();
+                }))));
+        div().absolute().inset_0().bg(gpui::rgba(0x0f1c2e88))
+            .flex().items_center().justify_center().child(panel).into_any_element()
+    }
+
+    fn render_bom_copy(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let Some(copy) = self.bom_copy.clone() else { return div().into_any_element() };
+        let mut panel = div()
+            .w(px(640.)).p_5().rounded_lg().bg(rgb(0xffffff)).shadow_lg()
+            .flex().flex_col().gap_3()
+            .child(div().text_lg().font_weight(gpui::FontWeight::BOLD).child("复制 BOM 到其它产品"))
+            .child(div().text_sm().text_color(rgb(0x5b6b7f)).child(format!(
+                "源 {} · 子件行原样复制，新 BOM 为草稿 v1.0", copy.src_id)))
+            .child(div().flex().gap_2().items_center()
+                .child(self.se_input(Field::BomCopy(0), &copy.code_q, "输入编码片段", 200., cx))
+                .child(self.se_input(Field::BomCopy(1), &copy.name_q, "输入名称片段", 320., cx)));
+        if let Some(matches) = self.picker_matches(Field::BomCopy(0), Field::BomCopy(1),
+            &copy.code_q, &copy.name_q, &copy.item_code, &copy.item_name) {
+            panel = panel.child(self.picker_dropdown("bom-copy-pick", &matches, cx,
+                |this, code, name, _uom, window, cx| {
+                    if let Some(c) = &mut this.bom_copy {
+                        c.item_code = code.clone();
+                        c.item_name = name.clone();
+                        c.code_q = code;
+                        c.name_q = name;
+                    }
+                    window.focus(&this.focus, cx);
+                }));
+        }
+        if !copy.error.is_empty() {
+            panel = panel.child(div().text_sm().text_color(rgb(0xdc2626)).child(copy.error.clone()));
+        }
+        panel = panel.child(div().flex().gap_2().justify_end()
+            .child(self.bom_btn("bom-copy-cancel".into(), "取消".into(), 0xe8eef7, 0x17233a)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.bom_copy = None;
+                    this.focus_field = Field::Search;
+                    cx.notify();
+                })))
+            .child(self.bom_btn("bom-copy-save".into(), "复制".into(), 0x2563eb, 0xffffff)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.submit_bom_copy();
+                    cx.notify();
+                }))));
+        div().absolute().inset_0().bg(gpui::rgba(0x0f1c2e88))
+            .flex().items_center().justify_center().child(panel).into_any_element()
+    }
+
+    fn render_bom_explode(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let Some(id) = self.bom_explode.clone() else { return div().into_any_element() };
+        let Some(bom) = find_in(&self.data.raw, "boms", "id", &id).cloned()
+            else { return div().into_any_element() };
+        let produce = parse_qty(&self.bom_explode_qty).filter(|q| *q > 0.0)
+            .unwrap_or_else(|| fnum(&bom, "qty"));
+        let direct = explode_bom(&self.data.raw, &bom, produce, false);
+        let exploded = explode_bom(&self.data.raw, &bom, produce, true);
+        let mut stock: HashMap<String, f64> = HashMap::new();
+        for ((code, _, _), (q, _, _)) in compute_bins(&self.data.raw) {
+            *stock.entry(code).or_default() += q;
+        }
+        let prod_name = self.item_of(&s(&bom, "item_code"))
+            .map(|v| s(&v, "name")).unwrap_or_default();
+        let tbl = |rows: &[ReqLine], title: &str| {
+            let mut t = div().flex().flex_col().gap_1()
+                .child(div().font_weight(gpui::FontWeight::BOLD).child(title.to_string()))
+                .child(div().flex().gap_2().text_sm()
+                    .font_weight(gpui::FontWeight::BOLD).text_color(rgb(0x5b6b7f))
+                    .child(div().w(px(180.)).flex_none().child("物料编码"))
+                    .child(div().w(px(300.)).flex_none().child("物料名称"))
+                    .child(div().w(px(110.)).flex_none().child("需求量"))
+                    .child(div().w(px(60.)).flex_none().child("单位"))
+                    .child(div().w(px(110.)).flex_none().child("源仓库"))
+                    .child(div().w(px(110.)).flex_none().child("现有库存"))
+                    .child(div().flex_1().child("缺口")));
+            for r in rows {
+                let name = self.item_of(&r.item_code)
+                    .map(|v| s(&v, "name")).unwrap_or_default();
+                let have = stock.get(&r.item_code).copied().unwrap_or(0.0);
+                t = t.child(div().flex().gap_2().text_sm()
+                    .child(div().w(px(180.)).flex_none().whitespace_nowrap()
+                        .overflow_hidden().text_ellipsis().child(r.item_code.clone()))
+                    .child(div().w(px(300.)).flex_none().whitespace_nowrap()
+                        .overflow_hidden().text_ellipsis().child(name))
+                    .child(div().w(px(110.)).flex_none().child(fmt_qty(r.qty)))
+                    .child(div().w(px(60.)).flex_none().child(r.uom.clone()))
+                    .child(div().w(px(110.)).flex_none().child(
+                        if r.source_warehouse.is_empty() { "—".into() } else { r.source_warehouse.clone() }))
+                    .child(div().w(px(110.)).flex_none().child(fmt_qty(have)))
+                    .child(div().flex_1().text_color(
+                        if have < r.qty { rgb(0xb91c1c) } else { rgb(0x166534) })
+                        .child(if have < r.qty {
+                            format!("缺 {}", fmt_qty(round_p(r.qty - have, 6)))
+                        } else { "充足".into() })));
+            }
+            t
+        };
+        let panel = div()
+            .w(px(960.)).max_h(px(740.)).p_5().rounded_lg().bg(rgb(0xffffff)).shadow_lg()
+            .flex().flex_col().gap_3().overflow_hidden()
+            .child(div().text_lg().font_weight(gpui::FontWeight::BOLD)
+                .child(format!("{id} 展开需求")))
+            .child(div().flex().gap_2().items_center()
+                .child(div().text_sm().text_color(rgb(0x5b6b7f)).child(format!(
+                    "{} {} · 基数 {} {} · 按生产数量展开（含损耗率）",
+                    s(&bom, "item_code"), prod_name, fmt_qty(fnum(&bom, "qty")), s(&bom, "uom"))))
+                .child(self.se_input(Field::BomExplodeQty, &self.bom_explode_qty.clone(),
+                    "1000", 100., cx))
+                .child(div().text_sm().text_color(rgb(0x5b6b7f)).child(s(&bom, "uom"))))
+            .child(div().id("bom-explode-body").flex().flex_col().gap_4()
+                .max_h(px(520.)).overflow_y_scroll()
+                .child(tbl(&direct, "直接子件需求"))
+                .child(tbl(&exploded, "多级展开到原材料（汇总）")))
+            .child(div().flex().justify_end()
+                .child(self.bom_btn("bom-explode-close".into(), "关闭".into(), 0xe8eef7, 0x17233a)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.bom_explode = None;
+                        this.focus_field = Field::Search;
+                        cx.notify();
+                    }))));
+        div().absolute().inset_0().bg(gpui::rgba(0x0f1c2e88))
+            .flex().items_center().justify_center().child(panel).into_any_element()
+    }
+}
+
+impl Erp {
+    /// BOM 纸面（BOM.xlsx 版式）：标题 18 粗（屏显 24px）、右上文件编号/版本/制定日期 8 号（11px）、
+    /// 客户/产品编码/产品名称、表头序号/物料编码/物料名称/单位/单件用量/备注、
+    /// 编制/审核/批准、页脚表单编号（模板 form_no，默认 QP-032 FM060）。不显示金额。
+    fn render_bom_paper(&self, bom: &Value, prod: &Value) -> gpui::AnyElement {
+        let tpl = rows_of(&self.data.raw, "templates").iter()
+            .find(|t| s(t, "kind") == "bom").cloned();
+        let title = tpl.as_ref().map(|t| s(t, "title"))
+            .filter(|t| !t.is_empty()).unwrap_or_else(|| "BOM物料清单".into());
+        let form_no = tpl.as_ref().map(|t| s(t, "form_no"))
+            .filter(|t| !t.is_empty()).unwrap_or_else(|| "QP-032 FM060".into());
+        let row_h = tpl.as_ref().map(|t| fnum(t, "row_height"))
+            .filter(|h| *h > 0.0).unwrap_or(26.0) as f32;
+        let mut cols: Vec<(String, String, f32)> = tpl.as_ref()
+            .and_then(|t| t.get("cols").and_then(|c| c.as_array()).cloned())
+            .map(|arr| arr.iter().map(|c| (
+                s(c, "header"), s(c, "field"),
+                (fnum(c, "width") * 9.5) as f32)).collect())
+            .unwrap_or_default();
+        if cols.is_empty() {
+            cols = vec![
+                ("序号".into(), "no".into(), 48.), ("物料编码".into(), "code".into(), 137.),
+                ("物料名称".into(), "name".into(), 452.), ("单位".into(), "uom".into(), 91.),
+                ("单件用量".into(), "qty".into(), 107.), ("备注".into(), "remark".into(), 114.),
+            ];
+        }
+        let rows = bom_paper_rows(&self.data.raw, bom);
+        let date = s(bom, "created_at").chars().take(10).collect::<String>().replace('-', "/");
+        let version = fnum(bom, "version") as i64;
+        let cell = |text: String, w: f32, center: bool| {
+            let mut d = div().w(px(w)).flex_none().h_full().px_2()
+                .flex().items_center().border_r_1().border_color(rgb(0x9aa5b1))
+                .whitespace_nowrap().overflow_hidden().text_ellipsis();
+            if center {
+                d = d.justify_center();
+            }
+            d.child(text)
+        };
+        let mut paper = div().bg(rgb(0xffffff)).shadow_md().px_6().py_5()
+            .flex().flex_col().text_color(rgb(0x111111))
+            .child(div().flex().items_center().gap_3()
+                .child(div().w(px(290.)).flex_none().flex().flex_col()
+                    .child(div().text_size(px(20.)).font_weight(gpui::FontWeight::BOLD)
+                        .child("荃鼎医疗"))
+                    .child(div().text_size(px(10.)).text_color(rgb(0x5b6b7f))
+                        .child("东莞市荃鼎医疗用品有限公司")))
+                .child(div().flex_1().flex().justify_center()
+                    .child(div().text_size(px(24.)).font_weight(gpui::FontWeight::BOLD)
+                        .child(title)))
+                .child(div().w(px(230.)).flex_none().flex().flex_col().gap_1()
+                    .text_size(px(11.)).font_weight(gpui::FontWeight::BOLD)
+                    .child(format!("文件编号 ：{}", s(bom, "item_code")))
+                    .child(format!("版本：{version}.0"))
+                    .child(format!("制定日期：{date}"))))
+            .child(div().h(px(2.)).bg(rgb(0x111111)).mt_2())
+            .child(div().flex().gap_3().py_2().text_size(px(13.))
+                .font_weight(gpui::FontWeight::BOLD)
+                .child(div().w(px(340.)).flex_none().whitespace_nowrap()
+                    .overflow_hidden().text_ellipsis()
+                    .child(format!("客户名称：{}", s(bom, "customer"))))
+                .child(div().w(px(260.)).flex_none().whitespace_nowrap()
+                    .overflow_hidden().text_ellipsis()
+                    .child(format!("产品编码：{}", s(bom, "item_code"))))
+                .child(div().flex_1().whitespace_nowrap().overflow_hidden().text_ellipsis()
+                    .child(format!("产品名称：{}", s(prod, "name")))));
+        // 表头
+        let mut head = div().flex().bg(rgb(0xf2f4f7)).border_1()
+            .border_color(rgb(0x9aa5b1)).text_size(px(13.))
+            .font_weight(gpui::FontWeight::BOLD).h(px(row_h));
+        for (label, _, w) in &cols {
+            head = head.child(cell(label.clone(), *w, true));
+        }
+        paper = paper.child(head);
+        for r in &rows {
+            let mut row = div().flex().border_l_1().border_r_1().border_b_1()
+                .border_color(rgb(0x9aa5b1)).text_size(px(13.)).h(px(row_h))
+                .bg(if r.sub { rgb(0xfbfcfe) } else { rgb(0xffffff) });
+            for (_, field, w) in &cols {
+                let (text, center) = match field.as_str() {
+                    "no" => (r.no.clone(), true),
+                    "code" => (r.code.clone(), true),
+                    "name" => (r.name.clone(), false),
+                    "uom" => (r.uom.clone(), true),
+                    "qty" => (r.qty_text.clone(), true),
+                    "remark" => (r.remark.clone(), true),
+                    _ => (String::new(), true),
+                };
+                row = row.child(cell(text, *w, center));
+            }
+            paper = paper.child(row);
+        }
+        paper = paper
+            .child(div().flex().items_center().h(px(52.)).text_size(px(13.))
+                .child(div().w(px(320.)).flex_none().child("编制："))
+                .child(div().w(px(220.)).flex_none().flex().justify_center().child("审核："))
+                .child(div().flex_1().flex().justify_center().child("批准：")))
+            .child(div().flex().justify_between().text_size(px(11.))
+                .text_color(rgb(0x333333))
+                .child(div().w(px(200.)).flex_none())
+                .child(div().child("第 1 页 / 共 1 页"))
+                .child(div().child(format!("表单编号：{form_no}"))));
+        paper.into_any_element()
+    }
+
+    /// BOM 页上下两栏：上产品清单（一产品只列现行版，旧版历史版本切换），下纸面。
+    fn render_boms(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        self.ensure_bom_selection();
+        let products_all = self.bom_products();
+        let q = self.search.trim().to_lowercase();
+        let products: Vec<Value> = products_all.iter()
+            .filter(|p| q.is_empty()
+                || format!("{} {} {} {}", s(p, "code"), s(p, "name"), s(p, "spec"), s(p, "category"))
+                    .to_lowercase().contains(&q))
+            .cloned().collect();
+        let prod = self.item_of(&self.bom_sel_product)
+            .unwrap_or(Value::Object(Default::default()));
+        let bom = self.current_bom();
+        let versions = self.bom_versions(&self.bom_sel_product);
+        let allowed = self.has_perm("boms");
+        let btn_bg = if allowed { 0x2563eb } else { 0xb9c6d8 };
+        let mut root = div().flex().flex_col().gap_3().size_full()
+            .child(div().flex().items_center().gap_3()
+                .child(div().text_xl().font_weight(gpui::FontWeight::BOLD).child("BOM 物料清单"))
+                .child(div().text_sm().text_color(rgb(0x5b6b7f)).child(format!(
+                    "{} 个产品 · 点行看该产品 BOM；一产品只列现行版，旧版在「历史版本」里切换",
+                    products_all.len())))
+                .child(self.bom_btn("bom-new-product".into(), "＋ 新增产品".into(), btn_bg, 0xffffff)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_bom_new("");
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                    }))));
+        if !self.notice.is_empty() {
+            root = root.child(div().text_sm().text_color(rgb(0x166534)).child(self.notice.clone()));
+        }
+        root = root.child(self.input_box(Field::Search, "搜索产品",
+            &self.search.clone(), "输入产品编码 / 名称 / 规格即时过滤", cx));
+        // 上栏：产品清单
+        let cols: Vec<(&str, f32)> = vec![
+            ("#", 44.), ("产品编码", 190.), ("产品名称", 370.), ("规格型号", 180.),
+            ("物料类别", 150.), ("版本", 80.), ("状态", 90.),
+        ];
+        let cell = |text: String, w: f32| div().w(px(w)).flex_none().pr_2()
+            .whitespace_nowrap().overflow_hidden().text_ellipsis().child(text);
+        let rows_data: Vec<Vec<String>> = products.iter().enumerate().map(|(i, p)| {
+            let d = default_bom(&self.data.raw, &s(p, "code"));
+            vec![
+                format!("{}", i + 1),
+                s(p, "code"),
+                s(p, "name"),
+                if s(p, "spec").is_empty() { "—".into() } else { s(p, "spec") },
+                if s(p, "category").is_empty() { s(p, "group") } else { s(p, "category") },
+                match &d {
+                    Some(b) => format!("v{}.0", fnum(b, "version") as i64),
+                    None => "未建BOM".into(),
+                },
+                match &d {
+                    Some(b) => {
+                        let st = s(b, "status");
+                        if st.is_empty() { "草稿".into() } else { st }
+                    }
+                    None => String::new(),
+                },
+            ]
+        }).collect();
+        let codes: Vec<String> = products.iter().map(|p| s(p, "code")).collect();
+        let sel = self.bom_sel_product.clone();
+        let entity: Entity<Self> = cx.entity();
+        let rows_rc = Rc::new(rows_data);
+        let codes_rc = Rc::new(codes);
+        let total = rows_rc.len();
+        root = root.child(
+            div().flex().flex_col().rounded_lg().bg(rgb(0xffffff)).border_1()
+                .border_color(rgb(0xe2e8f2)).p_3().gap_2()
+                .child(div().flex().px_3().py_2().rounded_md().bg(rgb(0xe8eef7))
+                    .text_sm().font_weight(gpui::FontWeight::BOLD).overflow_hidden()
+                    .children(cols.iter().map(|(name, w)| cell(name.to_string(), *w))))
+                .child(uniform_list("bom-products", total, move |range, _window, _cx| {
+                    range.map(|r| {
+                        let row = &rows_rc[r];
+                        let code = codes_rc[r].clone();
+                        let entity = entity.clone();
+                        div().id(SharedString::from(format!("bom-prod-{r}")))
+                            .flex().items_center().px_3().h(px(32.)).overflow_hidden()
+                            .border_b_1().border_color(rgb(0xeef2f7)).cursor_pointer()
+                            .bg(if code == sel { rgb(0xeaf2fc) }
+                                else if r % 2 == 0 { rgb(0xffffff) } else { rgb(0xf7fafc) })
+                            .text_sm()
+                            .on_click(move |_, window, cx| {
+                                let code = code.clone();
+                                entity.update(cx, |this, cx| {
+                                    this.bom_sel_product = code;
+                                    this.bom_sel_id = default_bom(&this.data.raw, &this.bom_sel_product)
+                                        .map(|b| s(&b, "id")).unwrap_or_default();
+                                    this.bom_confirm.clear();
+                                    cx.notify();
+                                });
+                                window.refresh();
+                            })
+                            .children(row.iter().zip(cols.iter())
+                                .map(|(text, (_, w))| cell(text.clone(), *w)))
+                    }).collect()
+                }).h(px(190.))));
+        // 下栏：工具条 + 纸面 / 未建 BOM
+        match bom {
+            None => {
+                let preset = self.bom_sel_product.clone();
+                root = root.child(div().rounded_lg().bg(rgb(0xffffff)).border_1()
+                    .border_color(rgb(0xe2e8f2)).p_6().flex().flex_col().gap_3().items_center()
+                    .child(div().text_color(rgb(0x5b6b7f)).child(format!(
+                        "产品「{}」还没有 BOM。", s(&prod, "name"))))
+                    .child(self.bom_btn("bom-new-for-product".into(), "为该产品新建 BOM".into(),
+                        btn_bg, 0xffffff)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_bom_new(&preset);
+                            window.focus(&this.focus, cx);
+                            cx.notify();
+                        }))));
+            }
+            Some(bom) => {
+                let id = s(&bom, "id");
+                let version = fnum(&bom, "version") as i64;
+                let status = s(&bom, "status");
+                let status = if status.is_empty() { "草稿".to_string() } else { status };
+                let paper_rows = bom_paper_rows(&self.data.raw, &bom).len();
+                let mut bar = div().flex().items_center().gap_2().flex_wrap()
+                    .child(div().font_weight(gpui::FontWeight::BOLD).child(s(&prod, "name")))
+                    .child(div().text_sm().text_color(rgb(0x5b6b7f)).child(format!(
+                        "产品编码 {} · 版本 v{version}.0 · {paper_rows} 行（含子件）",
+                        s(&bom, "item_code"))))
+                    .child(div().px_2().py_1().rounded_md().text_sm()
+                        .bg(if status == "定版" { rgb(0xdcfce7) } else { rgb(0xfef3c7) })
+                        .child(status.clone()))
+                    .when(fbool(&bom, "is_default"), |d| d.child(
+                        div().px_2().py_1().rounded_md().text_sm().bg(rgb(0xdbeafe)).child("现行版")))
+                    .when(!fbool(&bom, "is_active"), |d| d.child(
+                        div().px_2().py_1().rounded_md().text_sm().bg(rgb(0xfee2e2)).child("已停用")));
+                // 历史版本切换（点选循环）
+                let ver_ids: Vec<String> = versions.iter().map(|b| s(b, "id")).collect();
+                bar = bar.child(self.bom_btn("bom-history".into(),
+                    format!("历史版本 v{version}.0（{status}）▾"), 0xe8eef7, 0x17233a)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !ver_ids.is_empty() {
+                            let pos = ver_ids.iter().position(|v| v == &this.bom_sel_id)
+                                .map(|p| (p + 1) % ver_ids.len()).unwrap_or(0);
+                            this.bom_sel_id = ver_ids[pos].clone();
+                            this.bom_confirm.clear();
+                        }
+                        cx.notify();
+                    })));
+                let id_edit = id.clone();
+                bar = bar.child(self.bom_btn("bom-edit".into(), "修改".into(), btn_bg, 0xffffff)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_bom_edit(&id_edit, false);
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                    })));
+                if status != "定版" {
+                    if self.bom_confirm == "finalize" {
+                        let id_fin = id.clone();
+                        bar = bar
+                            .child(div().text_sm().text_color(rgb(0xb91c1c))
+                                .child("定版后该 BOM 成为现行版，确认？"))
+                            .child(self.bom_btn("bom-finalize-yes".into(), "确认定版".into(),
+                                0x0f766e, 0xffffff)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.bom_finalize_action(&id_fin);
+                                    cx.notify();
+                                })))
+                            .child(self.bom_btn("bom-finalize-no".into(), "取消".into(),
+                                0xe8eef7, 0x17233a)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.bom_confirm.clear();
+                                    cx.notify();
+                                })));
+                    } else {
+                        bar = bar.child(self.bom_btn("bom-finalize".into(), "定版".into(),
+                            0x0f766e, 0xffffff)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.bom_perm_ok() {
+                                    this.bom_confirm = "finalize".into();
+                                }
+                                cx.notify();
+                            })));
+                    }
+                }
+                let id_rev = id.clone();
+                bar = bar.child(self.bom_btn("bom-revise".into(), "升版".into(), 0xe8eef7, 0x17233a)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_bom_edit(&id_rev, true);
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                    })));
+                let id_copy = id.clone();
+                bar = bar.child(self.bom_btn("bom-copy".into(), "复制到其它产品".into(),
+                    0xe8eef7, 0x17233a)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.bom_perm_ok() {
+                            this.bom_copy = Some(BomCopyUi { src_id: id_copy.clone(),
+                                code_q: String::new(), name_q: String::new(),
+                                item_code: String::new(), item_name: String::new(),
+                                error: String::new() });
+                            this.focus_field = Field::BomCopy(0);
+                            window.focus(&this.focus, cx);
+                        }
+                        cx.notify();
+                    })));
+                let id_exp = id.clone();
+                bar = bar.child(self.bom_btn("bom-explode".into(), "展开需求".into(),
+                    0xe8eef7, 0x17233a)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.bom_explode = Some(id_exp.clone());
+                        this.focus_field = Field::BomExplodeQty;
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                    })));
+                let id_tgl = id.clone();
+                bar = bar.child(self.bom_btn("bom-toggle".into(),
+                    if fbool(&bom, "is_active") { "停用".into() } else { "启用".into() },
+                    0xe8eef7, 0x17233a)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.bom_toggle_active(&id_tgl);
+                        cx.notify();
+                    })));
+                if self.bom_confirm == "delete" {
+                    let id_del = id.clone();
+                    bar = bar
+                        .child(div().text_sm().text_color(rgb(0xb91c1c))
+                            .child(format!("确认删除 BOM {id}？")))
+                        .child(self.bom_btn("bom-delete-yes".into(), "确认删除".into(),
+                            0xdc2626, 0xffffff)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.bom_delete_action(&id_del);
+                                cx.notify();
+                            })))
+                        .child(self.bom_btn("bom-delete-no".into(), "取消".into(),
+                            0xe8eef7, 0x17233a)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.bom_confirm.clear();
+                                cx.notify();
+                            })));
+                } else {
+                    bar = bar.child(self.bom_btn("bom-delete".into(), "删除".into(),
+                        0xfee2e2, 0xb91c1c)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.bom_perm_ok() {
+                                this.bom_confirm = "delete".into();
+                            }
+                            cx.notify();
+                        })));
+                }
+                root = root.child(div().flex().flex_col().gap_2().flex_1().overflow_hidden()
+                    .child(bar)
+                    .child(div().id("bom-paper-wrap").flex_1().overflow_y_scroll()
+                        .bg(rgb(0xe8edf2)).rounded_lg().p_4()
+                        .child(self.render_bom_paper(&bom, &prod))));
+            }
+        }
+        root.into_any_element()
     }
 }
 
@@ -2584,13 +4176,20 @@ impl Render for Erp {
                 "操作人：{}",
                 if self.operator.is_empty() { "（未设密码）" } else { &self.operator }
             )))
-            .child(div().px_2().text_xs().text_color(rgb(0x8fa6c4)).child("GPUI v0.4.0 库存单据可写"));
+            .child(div().px_2().text_xs().text_color(rgb(0x8fa6c4)).child("GPUI v0.5.0 BOM 可写"));
         let content = match nav {
             0 => self.render_dashboard().into_any_element(),
+            4 => self.render_boms(cx),
             11 => self.render_settings().into_any_element(),
             _ => self.render_module(cx),
         };
-        let form_overlay = if self.form.is_some() {
+        let form_overlay = if self.bom_form.is_some() {
+            Some(self.render_bom_form(cx))
+        } else if self.bom_copy.is_some() {
+            Some(self.render_bom_copy(cx))
+        } else if self.bom_explode.is_some() {
+            Some(self.render_bom_explode(cx))
+        } else if self.form.is_some() {
             Some(self.render_form(cx))
         } else if self.se_form.is_some() {
             Some(self.render_se_form(cx))
@@ -2829,6 +4428,267 @@ mod tests {
         assert_eq!(s(find_in(&data2.raw, "stock_entries", "id", &issue).unwrap(), "status"), "Reversed");
         assert_eq!(bin_qty(&data2.raw, "TEST-GPUI-SE-A", "原材料仓", "TEST-GPUI-LOT-1"), 10.0);
         assert_eq!(bin_qty(&data2.raw, "TEST-GPUI-SE-A", "原材料仓", "TEST-GPUI-LOT-2"), 10.0);
+        let bak = db_path().parent().unwrap().join("backup")
+            .join(format!("qd_erp_{}.db", today_str()));
+        assert!(bak.exists(), "backup missing");
+    }
+
+    fn bom_synth() -> HashMap<String, Vec<Value>> {
+        let mut raw: HashMap<String, Vec<Value>> = HashMap::new();
+        raw.insert("items".into(), vec![
+            serde_json::json!({"code":"FG","name":"成品电极","group":"成品","uom":"PCS","disabled":false}),
+            serde_json::json!({"code":"FG2","name":"成品二","group":"成品","uom":"PCS","disabled":false}),
+            serde_json::json!({"code":"FG3","name":"成品三","group":"成品","uom":"PCS","disabled":false}),
+            serde_json::json!({"code":"SEMI","name":"半成品胶","group":"半成品","uom":"PCS","disabled":false}),
+            serde_json::json!({"code":"LBL","name":"标签","group":"包材","uom":"张","disabled":false}),
+            serde_json::json!({"code":"BOX","name":"纸盒","group":"包材","uom":"PCS","disabled":false}),
+            serde_json::json!({"code":"RM-M","name":"离型膜","group":"原材料","uom":"米","disabled":false}),
+            serde_json::json!({"code":"RM-P","name":"纽扣","group":"原材料","uom":"PCS","disabled":false}),
+            serde_json::json!({"code":"X","name":"物料X","group":"半成品","uom":"个","disabled":false}),
+            serde_json::json!({"code":"Y","name":"物料Y","group":"半成品","uom":"个","disabled":false}),
+        ]);
+        raw.insert("warehouses".into(), vec![
+            serde_json::json!({"name":"原材料仓","is_group":false,"disabled":false}),
+            serde_json::json!({"name":"在制仓","is_group":false,"disabled":false}),
+        ]);
+        for t in ["boms", "work_orders"] {
+            raw.insert(t.into(), Vec::new());
+        }
+        raw
+    }
+    fn bl(code: &str, qty: f64, scrap: f64, wh: &str, remark: &str) -> BomLineInput {
+        BomLineInput { item_code: code.into(), qty, scrap_pct: scrap,
+            source_warehouse: wh.into(), remark: remark.into() }
+    }
+    fn bi(code: &str, customer: &str, is_default: bool, lines: Vec<BomLineInput>) -> BomInput {
+        BomInput { item_code: code.into(), qty: 1.0, customer: customer.into(),
+            description: String::new(), is_active: true, is_default, lines }
+    }
+    fn bom_of(raw: &HashMap<String, Vec<Value>>, id: &str) -> Value {
+        find_in(raw, "boms", "id", id).unwrap().clone()
+    }
+    fn req_qty(rows: &[ReqLine], code: &str) -> f64 {
+        rows.iter().filter(|r| r.item_code == code).map(|r| r.qty).sum()
+    }
+
+    #[test]
+    fn bom_flow() {
+        let mut raw = bom_synth();
+        // 分数用量录入与显示：计数单位 1/25，米保持小数
+        assert_eq!(parse_qty("1/25"), Some(0.04));
+        assert_eq!(parse_qty("0.02"), Some(0.02));
+        assert_eq!(parse_qty("1/0"), None);
+        assert_eq!(format_unit_qty(0.04, "PCS"), "1/25");
+        assert_eq!(format_unit_qty(0.02, "米"), "0.02");
+        assert_eq!(format_unit_qty(0.5, "个"), "1/2");
+        assert_eq!(format_unit_qty(2.0, "PCS"), "2");
+
+        // 校验：产品/子件不存在、用量 0、空行、基数 0、含自身
+        assert!(save_bom(&mut raw, None, None,
+            &bi("NOPE", "", true, vec![bl("LBL", 1.0, 0.0, "", "")])).is_err());
+        assert!(save_bom(&mut raw, None, None,
+            &bi("FG", "", true, vec![bl("NOPE", 1.0, 0.0, "", "")]))
+            .unwrap_err().contains("不存在"));
+        assert!(save_bom(&mut raw, None, None,
+            &bi("FG", "", true, vec![bl("LBL", 0.0, 0.0, "", "")]))
+            .unwrap_err().contains("用量必须大于 0"));
+        assert!(save_bom(&mut raw, None, None, &bi("FG", "", true, vec![])).is_err());
+        let mut bad_base = bi("FG", "", true, vec![bl("LBL", 1.0, 0.0, "", "")]);
+        bad_base.qty = 0.0;
+        assert!(save_bom(&mut raw, None, None, &bad_base).is_err());
+        assert!(save_bom(&mut raw, None, None,
+            &bi("FG", "", true, vec![bl("FG", 1.0, 0.0, "", "")]))
+            .unwrap_err().contains("不能包含成品自身"));
+        assert!(rows_of(&raw, "boms").is_empty(), "校验失败不落半单");
+
+        // 新建 FG BOM（SEMI 尚无子件 BOM）：同物料 BOX 两行
+        let fg_lines = vec![
+            bl("LBL", 1.0, 0.0, "原材料仓", ""),
+            bl("SEMI", 2.0, 5.0, "在制仓", ""),
+            bl("BOX", 0.04, 0.0, "原材料仓", "一盒装25PCS"),
+            bl("BOX", 1.0, 0.0, "原材料仓", "外箱"),
+        ];
+        let fg_id = save_bom(&mut raw, None, None,
+            &bi("FG", "客户甲", true, fg_lines.clone())).unwrap();
+        let fg = bom_of(&raw, &fg_id);
+        assert_eq!(s(&fg, "status"), "草稿");
+        assert_eq!(fnum(&fg, "version"), 1.0);
+        assert_eq!(s(&fg, "customer"), "客户甲");
+        assert_eq!(bom_lines_of(&fg).len(), 4, "同物料多行保留");
+        assert_eq!(s(&bom_lines_of(&fg)[2], "uom"), "PCS", "单位以物料主数据回填");
+        let paper = bom_paper_rows(&raw, &fg);
+        assert_eq!(paper.len(), 4, "子件 BOM 未建时纸面无展开行");
+        assert_eq!(paper[2].qty_text, "1/25");
+        assert_eq!(paper[3].code, "BOX");
+
+        // 子件 BOM 单独新建（SEMI）：保存后 FG 纸面自动展开 2.1/2.2 备注子件
+        let semi_id = save_bom(&mut raw, None, None, &bi("SEMI", "", true, vec![
+            bl("RM-M", 0.02, 10.0, "原材料仓", ""),
+            bl("RM-P", 0.02, 0.0, "原材料仓", ""),
+        ])).unwrap();
+        finalize_bom(&mut raw, &semi_id).unwrap();
+        let paper = bom_paper_rows(&raw, &bom_of(&raw, &fg_id));
+        assert_eq!(paper.len(), 6);
+        assert_eq!(paper[2].no, "2.1");
+        assert_eq!(paper[2].code, "RM-M");
+        assert_eq!(paper[2].qty_text, "0.04", "米小数：2×0.02");
+        assert_eq!(paper[2].remark, "子件");
+        assert!(paper[2].sub);
+        assert_eq!(paper[3].no, "2.2");
+        assert_eq!(paper[3].qty_text, "1/25", "PCS 分数：2×0.02=0.04");
+        assert_eq!(paper[3].remark, "子件");
+
+        // 后续任何 BOM 直接调用子件 BOM：FG2 用 SEMI 1 个，纸面 1.1/1.2 按比例换算
+        let fg2_id = save_bom(&mut raw, None, None,
+            &bi("FG2", "", true, vec![bl("SEMI", 1.0, 0.0, "在制仓", "")])).unwrap();
+        let paper2 = bom_paper_rows(&raw, &bom_of(&raw, &fg2_id));
+        assert_eq!(paper2.len(), 3);
+        assert_eq!(paper2[1].no, "1.1");
+        assert_eq!(paper2[1].qty_text, "0.02");
+        assert_eq!(paper2[2].qty_text, "1/50");
+
+        // 多级展开：直接需求（含损耗、同物料汇总）与展开到原材料汇总
+        let fg = bom_of(&raw, &fg_id);
+        let direct = explode_bom(&raw, &fg, 100.0, false);
+        assert_eq!(req_qty(&direct, "LBL"), 100.0);
+        assert_eq!(req_qty(&direct, "SEMI"), 210.0, "2×100×1.05 损耗");
+        assert_eq!(req_qty(&direct, "BOX"), 104.0, "同物料多行展开汇总 4+100");
+        let exploded = explode_bom(&raw, &fg, 100.0, true);
+        assert_eq!(req_qty(&exploded, "SEMI"), 0.0, "展开后半成品不再出现");
+        assert!((req_qty(&exploded, "RM-M") - 4.62).abs() < 1e-9, "210×0.02×1.1");
+        assert!((req_qty(&exploded, "RM-P") - 4.2).abs() < 1e-9);
+        assert_eq!(req_qty(&exploded, "LBL"), 100.0);
+        assert_eq!(req_qty(&exploded, "BOX"), 104.0);
+        assert!(exploded.iter().find(|r| r.item_code == "RM-M").unwrap().level >= 2);
+
+        // 定版 → 定版可直接修改，版本与定版状态不变
+        finalize_bom(&mut raw, &fg_id).unwrap();
+        let fg = bom_of(&raw, &fg_id);
+        assert_eq!(s(&fg, "status"), "定版");
+        assert!(fbool(&fg, "is_default") && fbool(&fg, "is_active"));
+        let created = s(&fg, "created_at");
+        let mut edited = bi("FG", "客户甲", true, fg_lines.clone());
+        edited.lines[0].qty = 2.0;
+        save_bom(&mut raw, Some(&fg_id), None, &edited).unwrap();
+        let fg = bom_of(&raw, &fg_id);
+        assert_eq!(fnum(&fg, "version"), 1.0, "定版直接改版本不变");
+        assert_eq!(s(&fg, "status"), "定版", "定版直接改状态不变");
+        assert_eq!(s(&fg, "created_at"), created);
+        assert_eq!(fnum(&bom_lines_of(&fg)[0], "qty"), 2.0);
+
+        // 升版留历史：新 v2 草稿，旧 v1 定版仍为现行版；v2 定版后现行版切换
+        let mut rev = bi("FG", "客户甲", false, fg_lines.clone());
+        rev.lines[0].qty = 3.0;
+        let fg_v2 = save_bom(&mut raw, None, Some(&fg_id), &rev).unwrap();
+        assert_ne!(fg_v2, fg_id);
+        let v2 = bom_of(&raw, &fg_v2);
+        assert_eq!(fnum(&v2, "version"), 2.0);
+        assert_eq!(s(&v2, "status"), "草稿");
+        assert_eq!(s(&default_bom(&raw, "FG").unwrap(), "id"), fg_id, "草稿不抢现行版");
+        finalize_bom(&mut raw, &fg_v2).unwrap();
+        assert_eq!(s(&default_bom(&raw, "FG").unwrap(), "id"), fg_v2);
+        let v1 = bom_of(&raw, &fg_id);
+        assert_eq!(s(&v1, "status"), "定版", "旧版保留历史");
+        assert!(!fbool(&v1, "is_default"));
+
+        // 循环引用：间接 SEMI→FG（FG→SEMI）拦截且不落库；新建 X→Y 而 Y→X 拦截
+        let semi_before = bom_of(&raw, &semi_id);
+        let err = save_bom(&mut raw, Some(&semi_id), None,
+            &bi("SEMI", "", true, vec![bl("FG", 1.0, 0.0, "", "")])).unwrap_err();
+        assert!(err.contains("循环引用"), "{err}");
+        assert_eq!(bom_lines_of(&bom_of(&raw, &semi_id)).len(),
+            bom_lines_of(&semi_before).len(), "循环拦截不落半单");
+        save_bom(&mut raw, None, None,
+            &bi("Y", "", true, vec![bl("X", 1.0, 0.0, "", "")])).unwrap();
+        let err = save_bom(&mut raw, None, None,
+            &bi("X", "", true, vec![bl("Y", 1.0, 0.0, "", "")])).unwrap_err();
+        assert!(err.contains("循环引用"), "{err}");
+
+        // 复制 BOM：到 FG3 草稿 v1 行原样；复制到 SEMI（行含 SEMI 自身）拦截；目标不存在拦截
+        let copied = copy_bom(&mut raw, &fg_v2, "FG3").unwrap();
+        let cb = bom_of(&raw, &copied);
+        assert_eq!(s(&cb, "status"), "草稿");
+        assert_eq!(fnum(&cb, "version"), 1.0);
+        assert_eq!(bom_lines_of(&cb).len(), 4);
+        assert_eq!(s(&cb, "customer"), "客户甲");
+        assert!(copy_bom(&mut raw, &fg_v2, "SEMI").is_err());
+        assert!(copy_bom(&mut raw, &fg_v2, "NOPE").is_err());
+
+        // 停用/启用子件 BOM：停用后纸面不展开、展开按原材料计；启用恢复
+        let mut semi_input = bom_to_input(&bom_of(&raw, &semi_id));
+        semi_input.is_active = false;
+        save_bom(&mut raw, Some(&semi_id), None, &semi_input).unwrap();
+        assert!(default_bom(&raw, "SEMI").is_none());
+        assert_eq!(bom_paper_rows(&raw, &bom_of(&raw, &fg_v2)).len(), 4);
+        let exploded = explode_bom(&raw, &bom_of(&raw, &fg_v2), 100.0, true);
+        assert_eq!(req_qty(&exploded, "SEMI"), 210.0);
+        semi_input.is_active = true;
+        save_bom(&mut raw, Some(&semi_id), None, &semi_input).unwrap();
+        assert_eq!(bom_paper_rows(&raw, &bom_of(&raw, &fg_v2)).len(), 6);
+
+        // 删除：被未取消工单使用的 BOM 不能删
+        raw.entry("work_orders".into()).or_default().push(serde_json::json!({
+            "id": "WO-TEST-1", "bom_id": fg_v2, "status": "Not Started"}));
+        assert!(delete_bom(&mut raw, &fg_v2).unwrap_err().contains("已被工单"));
+        delete_bom(&mut raw, &copied).unwrap();
+        assert!(find_in(&raw, "boms", "id", &copied).is_none());
+    }
+
+    #[test]
+    fn bom_flow_db() {
+        // QD_ERP_DB 指向种子库副本：子件+成品 BOM 新建/定版/定版直接改/升版落库后重读核对，
+        // 之后 Go 版打开同一测试库应能读到 BOM 并展开（见交付说明）。
+        let data = load_data();
+        assert!(data.error.is_empty(), "{}", data.error);
+        let mut raw = data.raw.clone();
+        for (code, name, group, uom) in [
+            ("TEST-GPUI-BOM-FG", "GPUI BOM测试成品", "成品", "PCS"),
+            ("TEST-GPUI-BOM-SEMI", "GPUI BOM测试半成品", "半成品", "PCS"),
+            ("TEST-GPUI-BOM-RM", "GPUI BOM测试原料", "原材料", "米"),
+            ("TEST-GPUI-BOM-BOX", "GPUI BOM测试纸盒", "包材", "PCS"),
+        ] {
+            raw.entry("items".into()).or_default().push(serde_json::json!({
+                "code": code, "name": name, "group": group, "uom": uom,
+                "has_batch": false, "disabled": false,
+                "valuation_method": "Moving Average", "standard_rate": 0,
+                "created_at": now_str(), "modified_at": now_str()
+            }));
+        }
+        let semi_id = save_bom(&mut raw, None, None,
+            &bi("TEST-GPUI-BOM-SEMI", "", true, vec![
+                bl("TEST-GPUI-BOM-RM", 0.02, 10.0, "原材料仓", ""),
+            ])).unwrap();
+        finalize_bom(&mut raw, &semi_id).unwrap();
+        let fg_id = save_bom(&mut raw, None, None,
+            &bi("TEST-GPUI-BOM-FG", "测试客户", true, vec![
+                bl("TEST-GPUI-BOM-BOX", 0.04, 0.0, "原材料仓", "一盒装25PCS"),
+                bl("TEST-GPUI-BOM-SEMI", 2.0, 5.0, "在制仓", ""),
+                bl("TEST-GPUI-BOM-BOX", 1.0, 0.0, "原材料仓", "外箱"),
+            ])).unwrap();
+        finalize_bom(&mut raw, &fg_id).unwrap();
+        // 定版直接改备注，版本/状态不变
+        let mut edited = bom_to_input(&bom_of(&raw, &fg_id));
+        edited.lines[0].remark = "一盒装25PCS（改）".into();
+        save_bom(&mut raw, Some(&fg_id), None, &edited).unwrap();
+        // 升版 v2 草稿后定版成为现行版
+        let v2_id = save_bom(&mut raw, None, Some(&fg_id),
+            &bi("TEST-GPUI-BOM-FG", "测试客户", false, edited.lines.clone())).unwrap();
+        finalize_bom(&mut raw, &v2_id).unwrap();
+        save_data(&data, &raw, &data.counters).expect("save");
+        let data2 = load_data();
+        let v2 = bom_of(&data2.raw, &v2_id);
+        assert_eq!(fnum(&v2, "version"), 2.0);
+        assert_eq!(s(&v2, "status"), "定版");
+        assert_eq!(s(&default_bom(&data2.raw, "TEST-GPUI-BOM-FG").unwrap(), "id"), v2_id);
+        assert_eq!(s(&bom_of(&data2.raw, &fg_id), "status"), "定版");
+        let paper = bom_paper_rows(&data2.raw, &v2);
+        assert_eq!(paper.len(), 4, "3 行 + 子件展开 2.1");
+        assert_eq!(paper[0].qty_text, "1/25");
+        assert_eq!(paper[2].no, "2.1");
+        assert_eq!(paper[2].remark, "子件");
+        let exploded = explode_bom(&data2.raw, &v2, 100.0, true);
+        assert!((req_qty(&exploded, "TEST-GPUI-BOM-RM") - 4.62).abs() < 1e-9);
+        assert_eq!(req_qty(&exploded, "TEST-GPUI-BOM-BOX"), 104.0);
         let bak = db_path().parent().unwrap().join("backup")
             .join(format!("qd_erp_{}.db", today_str()));
         assert!(bak.exists(), "backup missing");
