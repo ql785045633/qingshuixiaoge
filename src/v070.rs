@@ -154,7 +154,7 @@ pub(crate) fn tpl_margins(tpl: &Value) -> (f64, f64, f64, f64) {
     // Go 默认 左5/右5/上5/下10，上限 40 与编辑器一致。
     let one = |k: &str, d: f64| {
         let v = fnum(tpl, k);
-        if v <= 0.0 { d } else { v.min(40.0) }
+        if !v.is_finite() || v <= 0.0 { d } else { v.min(40.0) }
     };
     (one("margin_left", 5.0), one("margin_right", 5.0),
      one("margin_top", 5.0), one("margin_bottom", 10.0))
@@ -163,7 +163,7 @@ pub(crate) fn tpl_margins(tpl: &Value) -> (f64, f64, f64, f64) {
 /// 保证工具栏改了立刻生效且不把纸面撑爆）。
 pub(crate) fn tpl_param(tpl: &Value, k: &str, d: f64, lo: f64, hi: f64) -> f64 {
     let v = fnum(tpl, k);
-    if v <= 0.0 { d } else { v.clamp(lo, hi) }
+    if !v.is_finite() || v <= 0.0 { d } else { v.clamp(lo, hi) }
 }
 /// 保存模板：id/kind/name/version 与栏目参数引用（field/orig/custom）锁定原始值，
 /// 只接受标题/编号/抬头/页面/字号/行高/边距/显隐/栏目文字/列宽/信息栏文字。
@@ -209,15 +209,18 @@ pub(crate) fn save_template(raw: &mut HashMap<String, Vec<Value>>, work: &Value)
              serde_json::json!(tpl_param(work, "pad_x", 6.0, 0.0, 24.0)));
     // Go 版 font_size/row_height/title/info/header/footer_size 为 int，
     // 写浮点（如 65.0）会导致 Go 版整库读失败，一律整数落库
-    for k in ["font_size", "title_size", "info_size", "header_size", "footer_size"] {
-        if let Some(v) = o.get(k).and_then(|x| x.as_f64()) {
-            o.insert(k.into(), serde_json::json!(v.round() as i64));
-        }
+    for (k, lo, hi, dflt) in [("font_size", 10.0, 20.0, 13.0),
+                              ("title_size", 12.0, 48.0, 29.0),
+                              ("info_size", 8.0, 24.0, 13.0),
+                              ("header_size", 8.0, 24.0, 13.0),
+                              ("footer_size", 8.0, 24.0, 13.0)] {
+        let v = o.get(k).and_then(|x| x.as_f64()).unwrap_or(dflt);
+        let v = if v.is_finite() { v.clamp(lo, hi) } else { dflt };
+        o.insert(k.into(), serde_json::json!(v.round() as i64));
     }
-    if let Some(v) = o.get("row_height").and_then(|x| x.as_f64()) {
-        o.insert("row_height".into(),
-                 serde_json::json!(v.clamp(18.0, 90.0).round() as i64));
-    }
+    let rh = o.get("row_height").and_then(|x| x.as_f64()).unwrap_or(30.0);
+    o.insert("row_height".into(), serde_json::json!(
+        if rh.is_finite() { rh.clamp(18.0, 90.0).round() as i64 } else { 30 }));
     // 栏目：文字/列宽可改，参数引用锁定
     let orig_cols = orig.get("cols").and_then(|c| c.as_array()).cloned().unwrap_or_default();
     let mut cols: Vec<Value> = Vec::new();
@@ -231,7 +234,9 @@ pub(crate) fn save_template(raw: &mut HashMap<String, Vec<Value>>, work: &Value)
                 co.insert("header".into(), Value::String(header));
             }
             let w = fnum(&wc, "width");
-            co.insert("width".into(), serde_json::json!(if w > 0.0 { w.max(2.0) } else { fnum(oc, "width") }));
+            co.insert("width".into(), serde_json::json!(
+                if w.is_finite() && w > 0.0 { w.max(2.0) }
+                else { fnum(oc, "width") }));
         }
         cols.push(c);
     }
@@ -1221,7 +1226,7 @@ pub(crate) fn import_opening_csv(raw: &mut HashMap<String, Vec<Value>>,
         }
         let qty_text = csv_get(row, 5);
         let qty: f64 = qty_text.replace(',', "").parse().unwrap_or(0.0);
-        if qty <= 0.0 {
+        if !qty.is_finite() || qty <= 0.0 {
             errs.push(format!("第{line_no}行 数量 {qty_text:?} 不对，必须大于 0"));
             continue;
         }
@@ -1275,8 +1280,26 @@ pub(crate) fn import_items_csv(raw: &mut HashMap<String, Vec<Value>>, text: &str
         }
         let get = |idx: usize| csv_get(row, idx);
         let or = |v: String, d: &str| if v.is_empty() { d.to_string() } else { v };
-        let min_stock: f64 = get(5 + off).parse().unwrap_or(0.0);
-        let shelf: i64 = get(6 + off).parse().unwrap_or(0);
+        if get(1).is_empty() {
+            return Err(format!("第{}行 物料 {code} 名称为空，整批未导入", i + 1));
+        }
+        // 最低库存/保质期：空=0，填了必须是有限非负数，NaN/inf 整批拒绝
+        let min_stock: f64 = if get(5 + off).is_empty() { 0.0 } else {
+            match get(5 + off).parse::<f64>() {
+                Ok(n) if n.is_finite() && n >= 0.0 => n,
+                _ => return Err(format!(
+                    "第{}行 物料 {code} 最低库存 {:?} 不对，必须是不小于 0 的数字，整批未导入",
+                    i + 1, get(5 + off))),
+            }
+        };
+        let shelf: i64 = if get(6 + off).is_empty() { 0 } else {
+            match get(6 + off).parse::<i64>() {
+                Ok(n) if n >= 0 => n,
+                _ => return Err(format!(
+                    "第{}行 物料 {code} 保质期 {:?} 不对，必须是不小于 0 的整数，整批未导入",
+                    i + 1, get(6 + off))),
+            }
+        };
         let has_batch = get(7 + off) == "是"
             || get(7 + off).eq_ignore_ascii_case("true") || get(7 + off) == "1";
         let mut obj = serde_json::Map::new();
@@ -1428,7 +1451,7 @@ pub(crate) fn backup_json(raw: &HashMap<String, Vec<Value>>,
         p
     }).collect();
     let state = serde_json::json!({
-        "version": "0.7.0", "company": company,
+        "version": env!("CARGO_PKG_VERSION"), "company": company,
         "items": rows_of(raw, "items"), "warehouses": rows_of(raw, "warehouses"),
         "batches": rows_of(raw, "batches"), "boms": rows_of(raw, "boms"),
         "work_orders": rows_of(raw, "work_orders"), "notices": rows_of(raw, "notices"),
@@ -1441,22 +1464,43 @@ pub(crate) fn backup_json(raw: &HashMap<String, Vec<Value>>,
 }
 pub(crate) fn restore_backup(text: &str)
     -> Result<(HashMap<String, Vec<Value>>, serde_json::Map<String, Value>, String), String> {
+    // 强校验（v0.9.0）：结构/主键唯一非空/必填/数量有限为正，任一不过整份
+    // 拒绝，调用方不落库——坏文件绝不清空当前数据
+    let bad = |e: String| format!("备份文件校验未通过，未恢复（当前数据未改动）：{e}");
     let v: Value = serde_json::from_str(text)
-        .map_err(|e| format!("备份文件格式不正确：{e}"))?;
-    let obj = v.as_object().ok_or("备份文件格式不正确：不是 JSON 对象")?;
-    // 至少含核心集合才认，避免误恢复其它 JSON 清空数据
-    if !obj.contains_key("items") || !obj.contains_key("warehouses") {
-        return Err("备份文件格式不正确：缺少 items/warehouses 集合".into());
+        .map_err(|e| bad(format!("不是合法 JSON：{e}")))?;
+    let obj = v.as_object()
+        .ok_or_else(|| bad("不是 JSON 对象".into()))?;
+    // 核心集合必须齐全（Go/GPUI 备份都写）；notices/people/customers/
+    // templates/equipment 在 Go 备份里 omitempty，空时可缺省
+    for k in ["items", "warehouses", "batches", "boms", "work_orders",
+              "stock_entries", "ledger", "counters", "company"] {
+        if !obj.contains_key(k) {
+            return Err(bad(format!("缺少 {k} 集合，不是完整的荃鼎 ERP 备份")));
+        }
     }
     let mut raw: HashMap<String, Vec<Value>> = HashMap::new();
     for t in TABLES {
-        let arr = obj.get(t).and_then(|x| x.as_array()).cloned().unwrap_or_default();
-        raw.insert(t.to_string(), arr);
+        match obj.get(t) {
+            None => { raw.insert(t.to_string(), Vec::new()); }
+            Some(Value::Array(arr)) => { raw.insert(t.to_string(), arr.clone()); }
+            Some(_) => return Err(bad(format!("集合 {t} 不是数组"))),
+        }
     }
     let counters = obj.get("counters").and_then(|x| x.as_object()).cloned()
-        .unwrap_or_default();
+        .ok_or_else(|| bad("counters 不是对象".into()))?;
     let company = obj.get("company").and_then(|x| x.as_str())
-        .unwrap_or("东莞市荃鼎医疗用品有限公司").to_string();
+        .ok_or_else(|| bad("company 不是字符串".into()))?.to_string();
+    // 备份不带登录密码：文件里就算有也剥掉，恢复后重设（同 Go 口径）
+    if let Some(people) = raw.get_mut("people") {
+        for person in people.iter_mut() {
+            if let Some(o) = person.as_object_mut() {
+                o.remove("password_hash");
+                o.remove("password");
+            }
+        }
+    }
+    validate_state(&raw, &counters).map_err(bad)?;
     Ok((raw, counters, company))
 }
 pub(crate) fn default_warehouses() -> Vec<Value> {
@@ -1505,46 +1549,17 @@ pub(crate) fn cleared_state(cur: &HashMap<String, Vec<Value>>,
 pub(crate) fn seed_db_path() -> PathBuf {
     db_path().with_file_name("qd_erp_seed.db")
 }
+/// 严格读种子库：文件不存在 Ok(None)；存在但损坏/校验不过 Err 明确报错，
+/// 调用方绝不拿坏种子覆盖当前数据（v0.9.0）。
 pub(crate) fn read_db_raw(path: &std::path::Path)
-    -> Option<(HashMap<String, Vec<Value>>, serde_json::Map<String, Value>, String)> {
+    -> Result<Option<(HashMap<String, Vec<Value>>,
+                      serde_json::Map<String, Value>, String)>, String> {
     if !path.exists() {
-        return None;
+        return Ok(None);
     }
-    let conn = rusqlite::Connection::open_with_flags(
-        path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
-    let mut raw: HashMap<String, Vec<Value>> = HashMap::new();
-    for t in TABLES {
-        let mut out = Vec::new();
-        if let Ok(mut stmt) = conn.prepare(&format!("SELECT v FROM {t} ORDER BY rowid")) {
-            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
-                for r in rows.flatten() {
-                    if let Ok(v) = serde_json::from_str::<Value>(&r) {
-                        out.push(v);
-                    }
-                }
-            }
-        }
-        raw.insert(t.to_string(), out);
-    }
-    let (mut counters, mut company) = (serde_json::Map::new(), String::new());
-    if let Ok(mut stmt) = conn.prepare("SELECT k, v FROM meta") {
-        if let Ok(rows) = stmt.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        }) {
-            for r in rows.flatten() {
-                match r.0.as_str() {
-                    "company" => company = r.1,
-                    "counters" => {
-                        if let Ok(Value::Object(m)) = serde_json::from_str::<Value>(&r.1) {
-                            counters = m;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    Some((raw, counters, company))
+    let (raw, counters, company, _) = read_db_file(path, true)
+        .map_err(|e| format!("种子库 {} 已损坏：{e}", path.display()))?;
+    Ok(Some((raw, counters, company)))
 }
 /// 预置补齐（每次启动）：种子物料按编码缺失补入（已有不覆盖，停用不删——
 /// 停用物料仍在库中不会被补回启用）；签名人员缺失新建、签名空补签名；
@@ -3255,11 +3270,18 @@ pub(crate) fn startup_prepare(data: Data) -> (Data, String) {
     }
     let flag = db_path().with_file_name("重置登录密码.flag");
     let flag_pending = flag.exists();
-    let seed = read_db_raw(&seed_db_path());
+    let (seed, seed_err) = match read_db_raw(&seed_db_path()) {
+        Ok(s) => (s, String::new()),
+        Err(e) => (None, e),
+    };
     let mut raw = data.raw.clone();
     let mut counters = data.counters.clone();
     let mut changed = false;
     let mut notes: Vec<String> = Vec::new();
+    if !seed_err.is_empty() {
+        // 种子损坏明确提示，绝不拿坏种子补齐/覆盖当前数据
+        notes.push(format!("{seed_err}；预置补齐已跳过，当前数据未改动"));
+    }
     if flag_pending {
         for p in raw.entry("people".into()).or_default().iter_mut() {
             if let Some(o) = p.as_object_mut() {
@@ -3276,7 +3298,7 @@ pub(crate) fn startup_prepare(data: Data) -> (Data, String) {
         }
     }
     if !changed {
-        return (data, String::new());
+        return (data, notes.join("；"));
     }
     match save_data(&data, &raw, &counters) {
         Ok(_) => {
@@ -3449,7 +3471,14 @@ impl Erp {
     }
     fn do_clear(&mut self) {
         if !self.perm_ok("model", "模型与设置") { return; }
-        let seed = read_db_raw(&seed_db_path());
+        let seed = match read_db_raw(&seed_db_path()) {
+            Ok(s) => s,
+            Err(e) => {
+                self.notice = format!("{e}；已取消清空，当前数据未改动");
+                self.settings_confirm.clear();
+                return;
+            }
+        };
         let seed_raw = seed.as_ref().map(|(r, _, _)| r);
         let (raw, counters) = cleared_state(&self.data.raw, seed_raw);
         let company = self.data.company.clone();
@@ -3468,7 +3497,9 @@ impl Erp {
     fn do_demo(&mut self) {
         if !self.perm_ok("model", "模型与设置") { return; }
         match read_db_raw(&seed_db_path()) {
-            Some((raw, counters, company)) => {
+            Err(e) => self.notice = format!(
+                "{e}；恢复演示已取消，当前数据未被覆盖"),
+            Ok(Some((raw, counters, company))) => {
                 let company = if company.is_empty() {
                     "东莞市荃鼎医疗用品有限公司".to_string()
                 } else { company };
@@ -3479,7 +3510,7 @@ impl Erp {
                     _ => {}
                 }
             }
-            None => self.notice = format!(
+            Ok(None) => self.notice = format!(
                 "未找到种子库 {}，无法恢复演示数据（交付 zip 内附 qd_erp_seed.db，请与 exe 同目录）",
                 seed_db_path().display()),
         }
@@ -3670,7 +3701,7 @@ impl Erp {
             .child(todo)
             .child(recent)
             .child(div().text_sm().text_color(rgb(0x5b6b7f)).child(format!(
-                "与 Go 版共用数据库 {}。GPUI v0.8.2 全模块可写：主数据/批次/库存单据/BOM/通知单/工单/表单模板，Excel 与 PDF 导出打印、CSV 导入导出、备份恢复、仪表台预警（临期 90 天、设备到期 30 天）。",
+                "与 Go 版共用数据库 {}。GPUI v0.9.0 全模块可写：主数据/批次/库存单据/BOM/通知单/工单/表单模板，Excel 与 PDF 导出打印、CSV 导入导出、备份恢复、仪表台预警（临期 90 天、设备到期 30 天）。",
                 self.data.db_path)))
     }
 }
@@ -3722,8 +3753,11 @@ impl Erp {
             o.insert(k.into(), Value::String(v.to_string()));
         };
         let set_num = |o: &mut serde_json::Map<String, Value>, k: &str, v: &str| {
+            // NaN/inf 不写入（json! 会变成 null 污染模板）
             if let Ok(n) = v.trim().parse::<f64>() {
-                o.insert(k.into(), serde_json::json!(n));
+                if n.is_finite() {
+                    o.insert(k.into(), serde_json::json!(n));
+                }
             }
         };
         match idx {
@@ -3753,6 +3787,7 @@ impl Erp {
             }
             200..=299 => {
                 if let Ok(n) = text.trim().parse::<f64>() {
+                    if !n.is_finite() { return; }
                     if let Some(cols) = o.get_mut("cols").and_then(|c| c.as_array_mut()) {
                         let others: f64 = cols.iter().enumerate()
                             .filter(|(i, _)| *i != idx - 200)
@@ -4222,7 +4257,7 @@ impl Erp {
                 "数据库：{}（与 Go 版共用，保存前自动备份到 backup/，检测到 Go 版改动先刷新不覆盖）",
                 self.data.db_path)))
             .child(div().text_color(rgb(0x5b6b7f)).child(
-                "GPUI 版 v0.8.2：全模块可写，表单模板编辑、通知单/BOM Excel 导出与 PDF 打印（export/ 目录，PDF 调用系统阅读器打开打印）、CSV 导入导出、备份恢复、仪表台预警、预置补齐。"));
+                "GPUI 版 v0.9.0：全模块可写，表单模板编辑、通知单/BOM Excel 导出与 PDF 打印（export/ 目录，PDF 调用系统阅读器打开打印）、CSV 导入导出、备份恢复、仪表台预警、预置补齐。"));
         if !self.notice.is_empty() {
             root = root.child(div().text_sm().text_color(rgb(0x166534))
                 .child(self.notice.clone()));
