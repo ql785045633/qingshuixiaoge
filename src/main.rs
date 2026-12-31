@@ -1,6 +1,6 @@
-// 荃鼎制造库存 ERP — Rust + GPUI 原生版 v0.2.0
+// 荃鼎制造库存 ERP — Rust + GPUI 原生版 v0.3.0
 // 只读接现有 qd_erp.db（Go 版 SQLite，每集合一张表 k/v JSON 行），不改生产数据。
-// v0.2.0：固定列宽防漂移、IME 中文输入、全模块只读列表+搜索。
+// v0.3.0：固定列宽防漂移、IME 中文输入、全模块只读列表+搜索。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use gpui::{
@@ -30,6 +30,7 @@ struct RowData {
     cells: Vec<String>,
     search: String,
     dim: bool,
+    key: String,
 }
 
 #[derive(Clone)]
@@ -45,6 +46,11 @@ struct Data {
     basic: Vec<Module>,           // 人员 / 客户
     counts: Vec<(String, usize)>,
     people: Vec<(String, String, bool)>,
+    perms: HashMap<String, Vec<String>>,
+    raw: HashMap<String, Vec<Value>>,
+    counters: serde_json::Map<String, Value>,
+    company: String,
+    hashes: HashMap<String, HashMap<String, String>>,
     db_path: String,
     error: String,
 }
@@ -105,7 +111,12 @@ fn status_cn(p: &str) -> String {
 
 fn row(cells: Vec<String>, dim: bool) -> RowData {
     let search = cells.join(" ").to_lowercase();
-    RowData { cells, search, dim }
+    RowData { cells, search, dim, key: String::new() }
+}
+fn row_key(cells: Vec<String>, dim: bool, key: String) -> RowData {
+    let mut r = row(cells, dim);
+    r.key = key;
+    r
 }
 
 fn load_data() -> Data {
@@ -113,7 +124,14 @@ fn load_data() -> Data {
     let mut d = Data { db_path: path.display().to_string(), ..Default::default() };
     d.modules = (0..12).map(|_| None).collect();
     if !path.exists() {
-        d.error = format!("未找到数据库 {}，请把本程序放到 Go 版 exe 同目录（与 qd_erp.db 同目录）再打开。", d.db_path);
+        // 打包种子库释放：同目录有 qd_erp_seed.db 时复制为 qd_erp.db（已有库绝不覆盖）
+        let seed = path.with_file_name("qd_erp_seed.db");
+        if seed.exists() {
+            let _ = std::fs::copy(&seed, &path);
+        }
+    }
+    if !path.exists() {
+        d.error = format!("未找到数据库 {}，请用完整 zip 解压（包内附 qd_erp.db），或把本程序放到 Go 版 exe 同目录再打开。", d.db_path);
         return d;
     }
     let conn = match rusqlite::Connection::open_with_flags(
@@ -126,24 +144,43 @@ fn load_data() -> Data {
             return d;
         }
     };
-    let load = |t: &str| -> Vec<Value> {
+    let mut all: HashMap<&str, Vec<Value>> = HashMap::new();
+    for t in TABLES {
         let mut out = Vec::new();
-        if let Ok(mut stmt) = conn.prepare(&format!("SELECT v FROM {t} ORDER BY rowid")) {
-            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+        let mut hm: HashMap<String, String> = HashMap::new();
+        if let Ok(mut stmt) = conn.prepare(&format!("SELECT k, v FROM {t} ORDER BY rowid")) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
                 for r in rows.flatten() {
-                    if let Ok(v) = serde_json::from_str::<Value>(&r) {
+                    hm.insert(r.0, hash_str(&r.1));
+                    if let Ok(v) = serde_json::from_str::<Value>(&r.1) {
                         out.push(v);
                     }
                 }
             }
         }
-        out
-    };
-    let mut all: HashMap<&str, Vec<Value>> = HashMap::new();
-    for t in TABLES {
-        let rows = load(t);
-        d.counts.push((t.to_string(), rows.len()));
-        all.insert(t, rows);
+        d.hashes.insert(t.to_string(), hm);
+        d.counts.push((t.to_string(), out.len()));
+        d.raw.insert(t.to_string(), out.clone());
+        all.insert(t, out);
+    }
+    if let Ok(mut stmt) = conn.prepare("SELECT k, v FROM meta") {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        }) {
+            for r in rows.flatten() {
+                match r.0.as_str() {
+                    "company" => d.company = r.1,
+                    "counters" => {
+                        if let Ok(Value::Object(m)) = serde_json::from_str::<Value>(&r.1) {
+                            d.counters = m;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
     let item_name: HashMap<String, String> = all["items"]
         .iter()
@@ -155,9 +192,9 @@ fn load_data() -> Data {
     d.modules[1] = Some(Module {
         title: "物料",
         cols: vec![("物料编码", 170.), ("物料名称", 430.), ("单位", 70.), ("物料组", 130.), ("类别", 130.), ("规格", 180.)],
-        rows: Rc::new(all["items"].iter().map(|v| row(vec![
+        rows: Rc::new(all["items"].iter().map(|v| row_key(vec![
             s(v, "code"), s(v, "name"), s(v, "uom"), s(v, "group"), s(v, "category"), s(v, "spec"),
-        ], v.get("disabled").and_then(|x| x.as_bool()).unwrap_or(false))).collect()),
+        ], v.get("disabled").and_then(|x| x.as_bool()).unwrap_or(false), s(v, "code"))).collect()),
     });
     // 仓库
     d.modules[2] = Some(Module {
@@ -165,9 +202,9 @@ fn load_data() -> Data {
         cols: vec![("仓库名称", 260.), ("上级仓库", 220.), ("类型", 160.), ("汇总仓", 90.), ("状态", 90.)],
         rows: Rc::new(all["warehouses"].iter().map(|v| {
             let dis = v.get("disabled").and_then(|x| x.as_bool()).unwrap_or(false);
-            row(vec![s(v, "name"), s(v, "parent"), s(v, "type"),
+            row_key(vec![s(v, "name"), s(v, "parent"), s(v, "type"),
                 if v.get("is_group").and_then(|x| x.as_bool()).unwrap_or(false) { "是".into() } else { "否".into() },
-                if dis { "停用".into() } else { "启用".into() }], dis)
+                if dis { "停用".into() } else { "启用".into() }], dis, s(v, "name"))
         }).collect()),
     });
     // 批次
@@ -251,8 +288,8 @@ fn load_data() -> Data {
         cols: vec![("设备编号", 130.), ("设备名称", 280.), ("类别", 110.), ("型号", 180.), ("状态", 90.), ("责任人", 110.), ("下次校准/保养", 140.)],
         rows: Rc::new(all["equipment"].iter().map(|v| {
             let next = if s(v, "kind") == "检验设备" { s(v, "next_calibration") } else { s(v, "next_maint") };
-            row(vec![s(v, "code"), s(v, "name"), s(v, "kind"), s(v, "model"), s(v, "status"),
-                s(v, "responsible"), next], s(v, "status") != "在用")
+            row_key(vec![s(v, "code"), s(v, "name"), s(v, "kind"), s(v, "model"), s(v, "status"),
+                s(v, "responsible"), next], s(v, "status") != "在用", s(v, "id"))
         }).collect()),
     });
     // 基础信息：人员 / 客户
@@ -262,8 +299,8 @@ fn load_data() -> Data {
             cols: vec![("姓名", 160.), ("部门", 160.), ("岗位", 160.), ("电话", 180.), ("状态", 90.)],
             rows: Rc::new(all["people"].iter().map(|v| {
                 let dis = v.get("disabled").and_then(|x| x.as_bool()).unwrap_or(false);
-                row(vec![s(v, "name"), s(v, "dept"), s(v, "role"), s(v, "phone"),
-                    if dis { "停用".into() } else { "启用".into() }], dis)
+                row_key(vec![s(v, "name"), s(v, "dept"), s(v, "role"), s(v, "phone"),
+                    if dis { "停用".into() } else { "启用".into() }], dis, s(v, "id"))
             }).collect()),
         },
         Module {
@@ -271,12 +308,18 @@ fn load_data() -> Data {
             cols: vec![("客户名称", 300.), ("联系人", 140.), ("电话", 180.), ("默认业务员", 130.), ("状态", 90.)],
             rows: Rc::new(all["customers"].iter().map(|v| {
                 let dis = v.get("disabled").and_then(|x| x.as_bool()).unwrap_or(false);
-                row(vec![s(v, "name"), s(v, "contact"), s(v, "phone"), s(v, "salesman"),
-                    if dis { "停用".into() } else { "启用".into() }], dis)
+                row_key(vec![s(v, "name"), s(v, "contact"), s(v, "phone"), s(v, "salesman"),
+                    if dis { "停用".into() } else { "启用".into() }], dis, s(v, "id"))
             }).collect()),
         },
     ];
     d.modules[10] = d.basic.first().cloned();
+    for v in &all["people"] {
+        let ps: Vec<String> = v.get("permissions").and_then(|x| x.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+            .unwrap_or_default();
+        d.perms.insert(s(v, "name"), ps);
+    }
     d.people = all["people"]
         .iter()
         .map(|v| (s(v, "name"), s(v, "password_hash"),
@@ -300,10 +343,13 @@ enum Field {
     Name,
     Password,
     Search,
+    Form(usize),
 }
 
 struct Erp {
-    data: Rc<Data>,
+    data: Data,
+    form: Option<Form>,
+    notice: String,
     logged_in: bool,
     operator: String,
     nav: usize,
@@ -320,7 +366,7 @@ struct Erp {
 
 impl Erp {
     fn new(cx: &mut Context<Self>) -> Self {
-        let data = Rc::new(load_data());
+        let data = load_data();
         let need_login = data.people.iter().any(|(_, h, dis)| !h.is_empty() && !dis);
         Self {
             logged_in: !need_login && data.error.is_empty(),
@@ -335,6 +381,8 @@ impl Erp {
             focus: cx.focus_handle(),
             marked_range: None,
             message: data.error.clone(),
+            form: None,
+            notice: String::new(),
             data,
         }
     }
@@ -367,6 +415,21 @@ impl Erp {
             Field::Name => &mut self.name_input,
             Field::Password => &mut self.password_input,
             Field::Search => &mut self.search,
+            Field::Form(i) => {
+                if self.form.as_ref().map(|f| i >= f.fields.len()).unwrap_or(true) {
+                    return &mut self.search;
+                }
+                &mut self.form.as_mut().unwrap().fields[i].value
+            }
+        }
+    }
+    fn has_perm(&self, perm: &str) -> bool {
+        if self.operator.is_empty() {
+            return true;
+        }
+        match self.data.perms.get(&self.operator) {
+            None => true,
+            Some(ps) => ps.is_empty() || ps.iter().any(|p| p == "admin" || p == perm),
         }
     }
 
@@ -414,6 +477,7 @@ impl Erp {
                     Field::Name => Field::Password,
                     Field::Password => Field::Name,
                     Field::Search => Field::Search,
+                    Field::Form(i) => Field::Form(i + 1),
                 };
             }
             _ => {}
@@ -476,6 +540,475 @@ impl Erp {
             )
     }
 
+    fn writable(&self) -> Option<(&'static str, &'static str, &'static str)> {
+        // (table, perm, 名称)
+        match (self.nav, self.basic_tab) {
+            (1, _) => Some(("items", "items", "物料")),
+            (2, _) => Some(("warehouses", "warehouses", "仓库")),
+            (9, _) => Some(("equipment", "equipment", "设备")),
+            (10, 0) => Some(("people", "basic", "人员")),
+            (10, 1) => Some(("customers", "basic", "客户")),
+            _ => None,
+        }
+    }
+
+    fn distinct(&self, table: &str, key: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        if let Some(rows) = self.data.raw.get(table) {
+            for v in rows {
+                let x = s(v, key);
+                if !x.is_empty() && !out.contains(&x) {
+                    out.push(x);
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    fn open_form(&mut self, edit_key: Option<String>) {
+        let Some((table, perm, name)) = self.writable() else { return };
+        if !self.has_perm(perm) {
+            self.notice = format!("操作人 {} 没有{name}模块权限，请在基础信息-人员里开通", self.operator);
+            return;
+        }
+        let cur: Value = edit_key
+            .as_ref()
+            .and_then(|k| {
+                self.data.raw.get(table)?.iter().find(|v| &key_of(table, v) == k).cloned()
+            })
+            .unwrap_or(Value::Object(Default::default()));
+        let g = |k: &str| s(&cur, k);
+        let gb = |k: &str| cur.get(k).and_then(|x| x.as_bool()).unwrap_or(false);
+        let fields = match table {
+            "items" => vec![
+                ff("code", "物料编码 *（不可改）", g("code")),
+                ff("name", "物料名称 *", g("name")),
+                ffo("group", "物料组", if g("group").is_empty() { "原材料".into() } else { g("group") },
+                    self.distinct("items", "group")),
+                ffo("category", "物料类别", g("category"), self.distinct("items", "category")),
+                ffo("uom", "单位", if g("uom").is_empty() { "个".into() } else { g("uom") },
+                    self.distinct("items", "uom")),
+                ff("spec", "规格", g("spec")),
+                ff("min_stock", "最低库存", g("min_stock")),
+                ff("shelf_life_days", "保质期(天)", g("shelf_life_days")),
+                ffb("has_batch", "启用批次", gb("has_batch")),
+                ffb("disabled", "停用", gb("disabled")),
+            ],
+            "warehouses" => {
+                let mut parents = vec![String::new()];
+                parents.extend(self.distinct("warehouses", "name"));
+                vec![
+                    ff("name", "仓库名称 *（不可改）", g("name")),
+                    ffo("parent", "上级仓库", g("parent"), parents),
+                    ffo("type", "类型", g("type"), self.distinct("warehouses", "type")),
+                    ffb("is_group", "汇总仓（不可存货）", gb("is_group")),
+                    ffb("disabled", "停用", gb("disabled")),
+                ]
+            }
+            "people" => {
+                let mut fs = vec![
+                    ff("name", "姓名 *", g("name")),
+                    ffo("dept", "部门", g("dept"), self.distinct("people", "dept")),
+                    ffo("role", "岗位", g("role"), self.distinct("people", "role")),
+                    ff("phone", "电话", g("phone")),
+                ];
+                let mut pw = ff("password", "登录密码（留空不改）", String::new());
+                pw.is_password = true;
+                fs.push(pw);
+                let perms: Vec<String> = cur.get("permissions").and_then(|x| x.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                    .unwrap_or_default();
+                for (k, label) in PERMS {
+                    fs.push(ffb(Box::leak(format!("perm_{k}").into_boxed_str()),
+                        Box::leak(format!("权限-{label}").into_boxed_str()),
+                        perms.iter().any(|p| p == k)));
+                }
+                fs.push(ffb("disabled", "停用", gb("disabled")));
+                fs
+            }
+            "customers" => vec![
+                ff("name", "客户名称 *", g("name")),
+                ff("contact", "联系人", g("contact")),
+                ff("phone", "电话", g("phone")),
+                ff("address", "地址", g("address")),
+                ffo("salesman", "默认业务员", g("salesman"), self.distinct("people", "name")),
+                ff("shipping", "默认发货", g("shipping")),
+                ff("freight", "默认运费", g("freight")),
+                ffb("disabled", "停用", gb("disabled")),
+            ],
+            _ => vec![ // equipment
+                ff("code", "设备编号 *", g("code")),
+                ff("name", "设备名称 *", g("name")),
+                ffo("kind", "类别", if g("kind").is_empty() { "生产设备".into() } else { g("kind") },
+                    vec!["生产设备".into(), "检验设备".into()]),
+                ff("model", "型号", g("model")),
+                ff("manufacturer", "制造商", g("manufacturer")),
+                ff("location", "所在位置", g("location")),
+                ffo("status", "状态", if g("status").is_empty() { "在用".into() } else { g("status") },
+                    vec!["在用".into(), "维修中".into(), "停用".into(), "报废".into()]),
+                ff("purchase_date", "购入日期", g("purchase_date")),
+                ffo("responsible", "责任人", g("responsible"), self.distinct("people", "name")),
+                ff("calibration_cycle", "校准周期(天)", g("calibration_cycle")),
+                ff("last_calibration", "上次校准", g("last_calibration")),
+                ff("maint_cycle", "保养周期(天)", g("maint_cycle")),
+                ff("last_maint", "上次保养", g("last_maint")),
+                ff("remark", "备注", g("remark")),
+            ],
+        };
+        self.form = Some(Form {
+            title: format!("{}{}", if edit_key.is_some() { "编辑" } else { "新建" }, name),
+            table,
+            perm,
+            edit_key,
+            fields,
+            error: String::new(),
+        });
+        self.focus_field = Field::Form(0);
+        self.marked_range = None;
+    }
+
+    fn save_form(&mut self) {
+        let Some(form) = self.form.clone() else { return };
+        let get = |k: &str| form.fields.iter().find(|f| f.key == k)
+            .map(|f| f.value.trim().to_string()).unwrap_or_default();
+        let getb = |k: &str| get(k) == "是";
+        let mut raw = self.data.raw.clone();
+        let mut counters = self.data.counters.clone();
+        let rows = raw.entry(form.table.to_string()).or_default();
+        let pos = form.edit_key.as_ref().and_then(|k| {
+            rows.iter().position(|v| &key_of(form.table, v) == k)
+        });
+        let mut obj: serde_json::Map<String, Value> = pos
+            .and_then(|i| rows[i].as_object().cloned())
+            .unwrap_or_default();
+        let set = |obj: &mut serde_json::Map<String, Value>, k: &str, v: Value| {
+            if v == Value::String(String::new()) {
+                obj.remove(k);
+            } else {
+                obj.insert(k.to_string(), v);
+            }
+        };
+        let err = |this: &mut Self, msg: String| {
+            if let Some(f) = &mut this.form {
+                f.error = msg;
+            }
+        };
+        match form.table {
+            "items" => {
+                let (code, name) = (get("code"), get("name"));
+                if code.is_empty() || name.is_empty() {
+                    return err(self, "物料编码和名称必填".into());
+                }
+                if pos.is_none() && rows.iter().any(|v| s(v, "code") == code) {
+                    return err(self, format!("物料编码 {code} 已存在"));
+                }
+                if let Some(i) = pos {
+                    obj.insert("code".into(), Value::String(s(&rows[i], "code")));
+                } else {
+                    obj.insert("code".into(), Value::String(code));
+                    obj.insert("created_at".into(), Value::String(now_str()));
+                }
+                set(&mut obj, "name", Value::String(name));
+                set(&mut obj, "group", Value::String(if get("group").is_empty() { "原材料".into() } else { get("group") }));
+                set(&mut obj, "category", Value::String(get("category")));
+                set(&mut obj, "uom", Value::String(if get("uom").is_empty() { "个".into() } else { get("uom") }));
+                set(&mut obj, "spec", Value::String(get("spec")));
+                if let Ok(n) = get("min_stock").parse::<f64>() {
+                    if n != 0.0 { obj.insert("min_stock".into(), serde_json::json!(n)); }
+                }
+                if let Ok(n) = get("shelf_life_days").parse::<i64>() {
+                    if n != 0 { obj.insert("shelf_life_days".into(), serde_json::json!(n)); }
+                }
+                obj.insert("has_batch".into(), Value::Bool(getb("has_batch")));
+                obj.insert("disabled".into(), Value::Bool(getb("disabled")));
+                obj.insert("valuation_method".into(), Value::String("Moving Average".into()));
+                obj.insert("modified_at".into(), Value::String(now_str()));
+            }
+            "warehouses" => {
+                let name = get("name");
+                if name.is_empty() {
+                    return err(self, "仓库名称必填".into());
+                }
+                if pos.is_none() && rows.iter().any(|v| s(v, "name") == name) {
+                    return err(self, format!("仓库「{name}」已存在"));
+                }
+                let parent = get("parent");
+                if !parent.is_empty() && !rows.iter().any(|v| s(v, "name") == parent) {
+                    return err(self, format!("上级仓库「{parent}」不存在"));
+                }
+                if let Some(i) = pos {
+                    obj.insert("name".into(), Value::String(s(&rows[i], "name")));
+                } else {
+                    obj.insert("name".into(), Value::String(name));
+                    obj.insert("created_at".into(), Value::String(now_str()));
+                }
+                set(&mut obj, "parent", Value::String(parent));
+                set(&mut obj, "type", Value::String(get("type")));
+                obj.insert("is_group".into(), Value::Bool(getb("is_group")));
+                obj.insert("disabled".into(), Value::Bool(getb("disabled")));
+                obj.insert("modified_at".into(), Value::String(now_str()));
+            }
+            "people" => {
+                let name = get("name");
+                if name.is_empty() {
+                    return err(self, "姓名必填".into());
+                }
+                if rows.iter().enumerate().any(|(i, v)| {
+                    Some(i) != pos && s(v, "name") == name
+                        && !v.get("disabled").and_then(|x| x.as_bool()).unwrap_or(false)
+                }) {
+                    return err(self, format!("人员 {name} 已存在"));
+                }
+                if pos.is_none() {
+                    let n = counters.get("PER").and_then(|x| x.as_i64()).unwrap_or(0) + 1;
+                    counters.insert("PER".into(), serde_json::json!(n));
+                    obj.insert("id".into(), Value::String(format!("PER-{n:04}")));
+                }
+                set(&mut obj, "name", Value::String(name));
+                set(&mut obj, "dept", Value::String(get("dept")));
+                set(&mut obj, "role", Value::String(get("role")));
+                set(&mut obj, "phone", Value::String(get("phone")));
+                let perms: Vec<Value> = PERMS.iter()
+                    .filter(|(k, _)| getb(&format!("perm_{k}")))
+                    .map(|(k, _)| Value::String(k.to_string()))
+                    .collect();
+                if perms.is_empty() {
+                    obj.remove("permissions");
+                } else {
+                    obj.insert("permissions".into(), Value::Array(perms));
+                }
+                if !get("password").is_empty() {
+                    obj.insert("password_hash".into(), Value::String(hash_password(&get("password"))));
+                }
+                obj.remove("password");
+                if getb("disabled") {
+                    obj.insert("disabled".into(), Value::Bool(true));
+                } else {
+                    obj.remove("disabled");
+                }
+            }
+            "customers" => {
+                let name = get("name");
+                if name.is_empty() {
+                    return err(self, "客户名称必填".into());
+                }
+                if rows.iter().enumerate().any(|(i, v)| {
+                    Some(i) != pos && s(v, "name") == name
+                        && !v.get("disabled").and_then(|x| x.as_bool()).unwrap_or(false)
+                }) {
+                    return err(self, format!("客户 {name} 已存在"));
+                }
+                if pos.is_none() {
+                    let n = counters.get("CUS").and_then(|x| x.as_i64()).unwrap_or(0) + 1;
+                    counters.insert("CUS".into(), serde_json::json!(n));
+                    obj.insert("id".into(), Value::String(format!("CUS-{n:04}")));
+                }
+                for k in ["name", "contact", "phone", "address", "salesman", "shipping", "freight"] {
+                    set(&mut obj, k, Value::String(get(k)));
+                }
+                if getb("disabled") {
+                    obj.insert("disabled".into(), Value::Bool(true));
+                } else {
+                    obj.remove("disabled");
+                }
+            }
+            _ => { // equipment
+                let (code, name) = (get("code"), get("name"));
+                if code.is_empty() || name.is_empty() {
+                    return err(self, "设备编号和名称必填".into());
+                }
+                if rows.iter().enumerate().any(|(i, v)| Some(i) != pos && s(v, "code") == code) {
+                    return err(self, format!("设备编号 {code} 已存在"));
+                }
+                if pos.is_none() {
+                    let n = counters.get("EQP").and_then(|x| x.as_i64()).unwrap_or(0) + 1;
+                    counters.insert("EQP".into(), serde_json::json!(n));
+                    obj.insert("id".into(), Value::String(format!("EQP-{n:04}")));
+                    obj.insert("created_at".into(), Value::String(now_str()));
+                }
+                for k in ["code", "name", "kind", "model", "manufacturer", "location", "status",
+                          "purchase_date", "responsible", "last_calibration", "last_maint", "remark"] {
+                    set(&mut obj, k, Value::String(get(k)));
+                }
+                for k in ["calibration_cycle", "maint_cycle"] {
+                    if let Ok(n) = get(k).parse::<i64>() {
+                        if n != 0 { obj.insert(k.into(), serde_json::json!(n)); }
+                    }
+                }
+                // recompute 下次日期（同 Go 版）
+                let lc = get("last_calibration");
+                let cc = get("calibration_cycle").parse::<i64>().unwrap_or(0);
+                if !lc.is_empty() {
+                    set(&mut obj, "next_calibration", Value::String(add_days(&lc, cc)));
+                }
+                let lm = get("last_maint");
+                let mc = get("maint_cycle").parse::<i64>().unwrap_or(0);
+                if !lm.is_empty() {
+                    set(&mut obj, "next_maint", Value::String(add_days(&lm, mc)));
+                }
+                obj.insert("modified_at".into(), Value::String(now_str()));
+            }
+        }
+        match pos {
+            Some(i) => rows[i] = Value::Object(obj),
+            None => rows.push(Value::Object(obj)),
+        }
+        match save_data(&self.data, &raw, &counters) {
+            Ok(_) => {
+                self.form = None;
+                self.focus_field = Field::Search;
+                self.notice = "已保存，与 Go 版共用同一数据库".into();
+                self.data = load_data();
+                self.refilter();
+            }
+            Err(e) if e == "EXTERNAL_CHANGED" => {
+                self.form = None;
+                self.focus_field = Field::Search;
+                self.data = load_data();
+                self.refilter();
+                self.notice = "数据已被 Go 版/其他程序更新，已刷新最新数据，请重新操作（未覆盖对方数据）".into();
+            }
+            Err(e) => err(self, e),
+        }
+    }
+
+    fn equipment_done(&mut self, calibrate: bool) {
+        let Some(form) = self.form.clone() else { return };
+        let Some(key) = form.edit_key.clone() else { return };
+        let mut raw = self.data.raw.clone();
+        let counters = self.data.counters.clone();
+        if let Some(rows) = raw.get_mut("equipment") {
+            if let Some(v) = rows.iter_mut().find(|v| key_of("equipment", v) == key) {
+                if let Some(obj) = v.as_object_mut() {
+                    let today = today_str();
+                    if calibrate {
+                        let cycle = obj.get("calibration_cycle").and_then(|x| x.as_i64()).unwrap_or(0);
+                        obj.insert("last_calibration".into(), Value::String(today.clone()));
+                        obj.insert("next_calibration".into(), Value::String(add_days(&today, cycle)));
+                    } else {
+                        let cycle = obj.get("maint_cycle").and_then(|x| x.as_i64()).unwrap_or(0);
+                        obj.insert("last_maint".into(), Value::String(today.clone()));
+                        obj.insert("next_maint".into(), Value::String(add_days(&today, cycle)));
+                    }
+                    obj.insert("modified_at".into(), Value::String(now_str()));
+                }
+            }
+        }
+        match save_data(&self.data, &raw, &counters) {
+            Ok(_) => {
+                self.form = None;
+                self.focus_field = Field::Search;
+                self.notice = if calibrate { "已完成校准，下次日期已推算".into() }
+                    else { "已完成保养，下次日期已推算".into() };
+                self.data = load_data();
+                self.refilter();
+            }
+            Err(e) if e == "EXTERNAL_CHANGED" => {
+                self.form = None;
+                self.data = load_data();
+                self.refilter();
+                self.notice = "数据已被其他程序更新，已刷新，请重新操作".into();
+            }
+            Err(e) => {
+                if let Some(f) = &mut self.form {
+                    f.error = e;
+                }
+            }
+        }
+    }
+
+    fn render_form(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let Some(form) = self.form.clone() else {
+            return div().into_any_element();
+        };
+        let mut panel = div()
+            .w(px(560.))
+            .max_h(px(720.))
+            .p_5()
+            .rounded_lg()
+            .bg(rgb(0xffffff))
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .overflow_hidden()
+            .child(div().text_lg().font_weight(gpui::FontWeight::BOLD).child(form.title.clone()));
+        for (i, f) in form.fields.iter().enumerate() {
+            if !f.options.is_empty() {
+                let cur = f.value.clone();
+                let opts = f.options.clone();
+                panel = panel.child(
+                    div().flex().items_center().gap_3()
+                        .child(div().w(px(150.)).flex_none().text_sm().text_color(rgb(0x5b6b7f)).child(f.label))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("opt-{i}")))
+                                .flex_1().h(px(34.)).px_3().flex().items_center()
+                                .rounded_md().border_1().border_color(rgb(0xd4dce6))
+                                .bg(rgb(0xf7fafc)).cursor_pointer()
+                                .child(if cur.is_empty() { "（空）点选".to_string() } else { format!("{cur} ▾") })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(form) = &mut this.form {
+                                        let field = &mut form.fields[i];
+                                        let pos = opts.iter().position(|o| o == &field.value)
+                                            .map(|p| (p + 1) % opts.len()).unwrap_or(0);
+                                        field.value = opts[pos].clone();
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            } else {
+                let field = Field::Form(i);
+                let value = if f.is_password {
+                    "•".repeat(f.value.chars().count())
+                } else {
+                    f.value.clone()
+                };
+                panel = panel.child(
+                    div().flex().items_center().gap_3()
+                        .child(div().w(px(150.)).flex_none().text_sm().text_color(rgb(0x5b6b7f)).child(f.label))
+                        .child(div().flex_1().child(self.input_box(field, "", &value, "", cx))),
+                );
+            }
+        }
+        if !form.error.is_empty() {
+            panel = panel.child(div().text_sm().text_color(rgb(0xdc2626)).child(form.error.clone()));
+        }
+        let mut foot = div().flex().gap_2().justify_end();
+        if form.table == "equipment" && form.edit_key.is_some() {
+            foot = foot
+                .child(div().id("eq-cal").px_4().py_2().rounded_md().bg(rgb(0xe8eef7))
+                    .cursor_pointer().child("完成校准")
+                    .on_click(cx.listener(|this, _, _, cx| { this.equipment_done(true); cx.notify(); })))
+                .child(div().id("eq-maint").px_4().py_2().rounded_md().bg(rgb(0xe8eef7))
+                    .cursor_pointer().child("完成保养")
+                    .on_click(cx.listener(|this, _, _, cx| { this.equipment_done(false); cx.notify(); })));
+        }
+        foot = foot
+            .child(div().id("form-cancel").px_4().py_2().rounded_md().bg(rgb(0xe8eef7))
+                .cursor_pointer().child("取消")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.form = None;
+                    this.focus_field = Field::Search;
+                    cx.notify();
+                })))
+            .child(div().id("form-save").px_5().py_2().rounded_md().bg(rgb(0x2563eb))
+                .text_color(rgb(0xffffff)).cursor_pointer().child("保存")
+                .on_click(cx.listener(|this, _, _, cx| { this.save_form(); cx.notify(); })));
+        panel = panel.child(foot);
+        div()
+            .absolute()
+            .inset_0()
+            .bg(gpui::rgba(0x0f1c2e88))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(panel)
+            .into_any_element()
+    }
+
     fn render_login(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
@@ -494,7 +1027,7 @@ impl Erp {
                     .flex_col()
                     .gap_4()
                     .child(div().text_2xl().font_weight(gpui::FontWeight::BOLD).child("荃鼎制造库存 ERP"))
-                    .child(div().text_sm().text_color(rgb(0x5b6b7f)).child("Rust + GPUI 原生版 v0.2.0（只读）"))
+                    .child(div().text_sm().text_color(rgb(0x5b6b7f)).child("Rust + GPUI 原生版 v0.3.0"))
                     .child(self.input_box(Field::Name, "姓名", &self.name_input.clone(), "输入姓名", cx))
                     .child(self.input_box(Field::Password, "登录密码", &self.password_input.clone(), "输入密码", cx))
                     .when(!self.message.is_empty(), |d| {
@@ -550,7 +1083,7 @@ impl Erp {
                 })),
             )
             .child(div().text_sm().text_color(rgb(0x5b6b7f)).child(format!(
-                "数据只读接 {}，GPUI 版暂不写回生产数据，录入请用 Go 版。",
+                "与 Go 版共用数据库 {}：物料/仓库/人员/客户/设备可写，BOM/通知单/库存单据下一批。",
                 self.data.db_path
             )))
     }
@@ -560,6 +1093,8 @@ impl Erp {
             return div().child("暂无数据").into_any_element();
         };
         let rows = module.rows.clone();
+        let entity: Entity<Self> = cx.entity();
+        let can_edit = self.writable().is_some();
         let cols = module.cols.clone();
         let filtered = self.filtered.clone();
         let total = filtered.len();
@@ -584,8 +1119,32 @@ impl Erp {
                     .items_center()
                     .gap_3()
                     .child(div().text_xl().font_weight(gpui::FontWeight::BOLD).child(module.title))
-                    .child(div().text_sm().text_color(rgb(0x5b6b7f)).child(format!("共 {total} 条 · 只读"))),
+                    .child(div().text_sm().text_color(rgb(0x5b6b7f)).child(format!(
+                        "共 {total} 条{}",
+                        if self.writable().is_some() { " · 点行编辑" } else { " · 只读（下一批可写）" }
+                    )))
+                    .when(self.writable().is_some(), |d| {
+                        let (_, perm, name) = self.writable().unwrap();
+                        let allowed = self.has_perm(perm);
+                        d.child(
+                            div()
+                                .id("new-btn")
+                                .px_4().py_1().rounded_md()
+                                .bg(if allowed { rgb(0x2563eb) } else { rgb(0xb9c6d8) })
+                                .text_color(rgb(0xffffff))
+                                .cursor_pointer()
+                                .child(format!("＋ 新建{name}"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_form(None);
+                                    window.focus(&this.focus, cx);
+                                    cx.notify();
+                                })),
+                        )
+                    }),
             );
+        if !self.notice.is_empty() {
+            root = root.child(div().text_sm().text_color(rgb(0x166534)).child(self.notice.clone()));
+        }
         if self.nav == 10 {
             root = root.child(
                 div().flex().gap_2().children(["人员", "客户"].iter().enumerate().map(|(i, name)| {
@@ -629,7 +1188,21 @@ impl Erp {
                         range
                             .map(|r| {
                                 let row = &rows[filtered[r]];
+                                let key = row.key.clone();
+                                let entity = entity.clone();
                                 div()
+                                    .id(SharedString::from(format!("row-{r}")))
+                                    .when(can_edit, |d| d.cursor_pointer())
+                                    .on_click(move |_, window, cx| {
+                                        if can_edit && !key.is_empty() {
+                                            let key = key.clone();
+                                            entity.update(cx, |this, cx| {
+                                                this.open_form(Some(key));
+                                                cx.notify();
+                                            });
+                                            window.refresh();
+                                        }
+                                    })
                                     .flex()
                                     .items_center()
                                     .px_3()
@@ -665,12 +1238,218 @@ impl Erp {
             .flex_col()
             .gap_3()
             .child(div().text_xl().font_weight(gpui::FontWeight::BOLD).child("模型与设置"))
-            .child(div().text_color(rgb(0x5b6b7f)).child(format!("数据库（只读）：{}", self.data.db_path)))
+            .child(div().text_color(rgb(0x5b6b7f)).child(format!("数据库：{}", self.data.db_path)))
             .child(div().text_color(rgb(0x5b6b7f)).child(
-                "GPUI 版 v0.2.0 为只读查看版：全模块列表与搜索已补齐，录入、单据、模板与导出仍在 Go 版操作。",
+                "GPUI 版 v0.3.0：物料/仓库/人员/客户/设备可新建编辑，与 Go 版共用同一数据库；保存前自动备份到 backup/，检测到 Go 版改动先刷新不覆盖。BOM/生产通知单/库存单据写操作下一批，模板与导出仍在 Go 版。",
             ))
     }
 }
+
+// ---------- 存储层（对齐 Go 版 storage.go） ----------
+fn hash_str(s: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(s.as_bytes());
+    hex::encode(h.finalize())
+}
+fn key_of(table: &str, v: &Value) -> String {
+    match table {
+        "items" => s(v, "code"),
+        "warehouses" => s(v, "name"),
+        _ => match v.get("id") {
+            Some(Value::Number(n)) => n.to_string(),
+            _ => s(v, "id"),
+        },
+    }
+}
+fn today_str() -> String {
+    let days = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0) as i64
+        + 8 * 3600)
+        / 86400;
+    // civil from days (Howard Hinnant)
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let dd = doy - (153 * mp + 2) / 5 + 1;
+    let mm = if mp < 10 { mp + 3 } else { mp - 9 };
+    let yy = if mm <= 2 { y + 1 } else { y };
+    format!("{yy:04}-{mm:02}-{dd:02}")
+}
+fn now_str() -> String {
+    format!("{} 00:00:00", today_str())
+}
+fn add_days(date: &str, days: i64) -> String {
+    if date.len() != 10 || days <= 0 {
+        return String::new();
+    }
+    let (y, m, d) = (
+        date[0..4].parse::<i64>().unwrap_or(0),
+        date[5..7].parse::<i64>().unwrap_or(0),
+        date[8..10].parse::<i64>().unwrap_or(0),
+    );
+    // days from civil
+    let yy = if m <= 2 { y - 1 } else { y };
+    let era = if yy >= 0 { yy } else { yy - 399 } / 400;
+    let yoe = yy - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let total = era * 146097 + doe - 719468 + days;
+    let z = total + 719468;
+    let era2 = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe2 = z - era2 * 146097;
+    let yoe2 = (doe2 - doe2 / 1460 + doe2 / 36524 - doe2 / 146096) / 365;
+    let y2 = yoe2 + era2 * 400;
+    let doy2 = doe2 - (365 * yoe2 + yoe2 / 4 - yoe2 / 100);
+    let mp2 = (5 * doy2 + 2) / 153;
+    let dd = doy2 - (153 * mp2 + 2) / 5 + 1;
+    let mm = if mp2 < 10 { mp2 + 3 } else { mp2 - 9 };
+    let y3 = if mm <= 2 { y2 + 1 } else { y2 };
+    format!("{y3:04}-{mm:02}-{dd:02}")
+}
+fn hash_password(pw: &str) -> String {
+    let seed = format!(
+        "{}-{}-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+        std::process::id(),
+        pw.len()
+    );
+    let salt = &hash_str(&seed)[..16];
+    let salt_bytes = hex::decode(salt).unwrap_or_default();
+    let mut h = Sha256::new();
+    h.update(&salt_bytes);
+    h.update(pw.as_bytes());
+    format!("{salt}:{}", hex::encode(h.finalize()))
+}
+
+/// 保存：并发检测 -> 写前每日备份 -> 事务增量写（同 Go 版）
+fn save_data(data: &Data, new_raw: &HashMap<String, Vec<Value>>,
+             counters: &serde_json::Map<String, Value>) -> Result<HashMap<String, HashMap<String, String>>, String> {
+    let path = db_path();
+    let mut conn = rusqlite::Connection::open(&path).map_err(|e| format!("打开数据库失败：{e}"))?;
+    conn.busy_timeout(std::time::Duration::from_millis(5000)).ok();
+    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
+        .map_err(|e| format!("数据库设置失败：{e}"))?;
+    // 并发检测：库中哈希与载入时不一致 = Go 版/其他程序已改动
+    for t in TABLES {
+        let mut hm: HashMap<String, String> = HashMap::new();
+        if let Ok(mut stmt) = conn.prepare(&format!("SELECT k, v FROM {t}")) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                for r in rows.flatten() {
+                    hm.insert(r.0, hash_str(&r.1));
+                }
+            }
+        }
+        if &hm != data.hashes.get(t).unwrap_or(&HashMap::new()) {
+            return Err("EXTERNAL_CHANGED".into());
+        }
+    }
+    // 写前每日备份（当天已有不重复）
+    if let Some(dir) = path.parent() {
+        let bak_dir = dir.join("backup");
+        let _ = std::fs::create_dir_all(&bak_dir);
+        let bak = bak_dir.join(format!("qd_erp_{}.db", today_str()));
+        if !bak.exists() {
+            let _ = conn.execute("VACUUM INTO ?1", [bak.display().to_string()]);
+        }
+    }
+    let tx = conn.transaction().map_err(|e| {
+        if e.to_string().contains("locked") || e.to_string().contains("busy") {
+            "数据库被占用（Go 版正在写入），稍等几秒再保存".to_string()
+        } else {
+            format!("开启事务失败：{e}")
+        }
+    })?;
+    let mut new_hashes: HashMap<String, HashMap<String, String>> = HashMap::new();
+    for t in TABLES {
+        let rows = new_raw.get(t).cloned().unwrap_or_default();
+        let old = data.hashes.get(t).cloned().unwrap_or_default();
+        let mut cur: HashMap<String, String> = HashMap::new();
+        for v in &rows {
+            let k = key_of(t, v);
+            let text = serde_json::to_string(v).unwrap_or_default();
+            let h = hash_str(&text);
+            cur.insert(k.clone(), h.clone());
+            if old.get(&k) != Some(&h) {
+                tx.execute(
+                    &format!("INSERT INTO {t}(k,v) VALUES(?1,?2) ON CONFLICT(k) DO UPDATE SET v=excluded.v"),
+                    rusqlite::params![k, text],
+                )
+                .map_err(|e| format!("写入 {t} 失败：{e}"))?;
+            }
+        }
+        for k in old.keys() {
+            if !cur.contains_key(k) {
+                tx.execute(&format!("DELETE FROM {t} WHERE k=?1"), [k])
+                    .map_err(|e| format!("删除 {t}/{k} 失败：{e}"))?;
+            }
+        }
+        new_hashes.insert(t.to_string(), cur);
+    }
+    let counters_text = serde_json::to_string(&Value::Object(counters.clone())).unwrap_or_default();
+    for (k, v) in [("company", data.company.clone()), ("counters", counters_text)] {
+        tx.execute(
+            "INSERT INTO meta(k,v) VALUES(?1,?2) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+            rusqlite::params![k, v],
+        )
+        .map_err(|e| format!("写入 meta 失败：{e}"))?;
+    }
+    tx.commit().map_err(|e| {
+        if e.to_string().contains("locked") || e.to_string().contains("busy") {
+            "数据库被占用（Go 版正在写入），稍等几秒再保存".to_string()
+        } else {
+            format!("提交失败：{e}")
+        }
+    })?;
+    Ok(new_hashes)
+}
+
+// ---------- 主数据表单 ----------
+#[derive(Clone)]
+struct FormField {
+    key: &'static str,
+    label: &'static str,
+    value: String,
+    options: Vec<String>, // 非空=点选循环下拉
+    is_bool: bool,
+    is_password: bool,
+}
+#[derive(Clone)]
+struct Form {
+    title: String,
+    table: &'static str,
+    perm: &'static str,
+    edit_key: Option<String>,
+    fields: Vec<FormField>,
+    error: String,
+}
+fn ff(key: &'static str, label: &'static str, value: String) -> FormField {
+    FormField { key, label, value, options: Vec::new(), is_bool: false, is_password: false }
+}
+fn ffo(key: &'static str, label: &'static str, value: String, options: Vec<String>) -> FormField {
+    FormField { key, label, value, options, is_bool: false, is_password: false }
+}
+fn ffb(key: &'static str, label: &'static str, on: bool) -> FormField {
+    FormField { key, label, value: if on { "是".into() } else { "否".into() },
+        options: vec!["是".into(), "否".into()], is_bool: true, is_password: false }
+}
+const PERMS: [(&str, &str); 13] = [
+    ("admin", "管理员"), ("items", "物料"), ("warehouses", "仓库"), ("batches", "批次"),
+    ("boms", "BOM"), ("workorders", "通知单/工单"), ("stockentries", "库存单据"),
+    ("equipment", "设备"), ("basic", "基础信息"), ("templates", "表单模板"),
+    ("model", "模型与设置"), ("delete", "删除"), ("export", "导出"),
+];
 
 // ---------- IME 中文输入（GPUI EntityInputHandler） ----------
 fn utf16_len(s: &str) -> usize {
@@ -846,15 +1625,24 @@ impl Render for Erp {
                 "操作人：{}",
                 if self.operator.is_empty() { "（未设密码）" } else { &self.operator }
             )))
-            .child(div().px_2().text_xs().text_color(rgb(0x8fa6c4)).child("GPUI v0.2.0 只读版"));
+            .child(div().px_2().text_xs().text_color(rgb(0x8fa6c4)).child("GPUI v0.3.0 主数据可写"));
         let content = match nav {
             0 => self.render_dashboard().into_any_element(),
             11 => self.render_settings().into_any_element(),
             _ => self.render_module(cx),
         };
-        root.flex()
-            .child(sidebar)
-            .child(div().flex_1().h_full().p_5().child(content))
+        let form_overlay = if self.form.is_some() {
+            Some(self.render_form(cx))
+        } else {
+            None
+        };
+        root.relative()
+            .child(
+                div().size_full().flex()
+                    .child(sidebar)
+                    .child(div().flex_1().h_full().p_5().child(content)),
+            )
+            .children(form_overlay)
             .into_any_element()
     }
 }
@@ -881,4 +1669,34 @@ fn main() {
         .detach_and_log_err(cx);
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn write_roundtrip() {
+        // QD_ERP_DB 指向 Go 版生成的测试库副本
+        let data = load_data();
+        assert!(data.error.is_empty(), "{}", data.error);
+        let ledger_before = data.raw.get("ledger").map(|v| v.len()).unwrap_or(0);
+        let mut raw = data.raw.clone();
+        raw.entry("items".into()).or_default().push(serde_json::json!({
+            "code": "TEST-GPUI-001", "name": "GPUI写入测试物料", "group": "原材料",
+            "uom": "个", "has_batch": false, "valuation_method": "Moving Average",
+            "standard_rate": 0, "disabled": false,
+            "created_at": now_str(), "modified_at": now_str()
+        }));
+        save_data(&data, &raw, &data.counters).expect("save");
+        let data2 = load_data();
+        assert!(data2.raw["items"].iter().any(|v| s(v, "code") == "TEST-GPUI-001"));
+        assert_eq!(data2.raw.get("ledger").map(|v| v.len()).unwrap_or(0), ledger_before);
+        // 并发检测：旧 data 再写应报 EXTERNAL_CHANGED
+        let err = save_data(&data, &raw, &data.counters).unwrap_err();
+        assert_eq!(err, "EXTERNAL_CHANGED");
+        // 备份生成
+        let bak = db_path().parent().unwrap().join("backup")
+            .join(format!("qd_erp_{}.db", today_str()));
+        assert!(bak.exists(), "backup missing");
+    }
 }
