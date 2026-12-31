@@ -1,13 +1,18 @@
-// 荃鼎制造库存 ERP — Rust + GPUI 原生版 v0.1.0（原型验证）
-// 只读接现有 qd_erp.db（Go 版 v2.2.5 的 SQLite，每集合一张表 k/v JSON 行），不改生产数据。
+// 荃鼎制造库存 ERP — Rust + GPUI 原生版 v0.2.0
+// 只读接现有 qd_erp.db（Go 版 SQLite，每集合一张表 k/v JSON 行），不改生产数据。
+// v0.2.0：固定列宽防漂移、IME 中文输入、全模块只读列表+搜索。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use gpui::{
-    div, prelude::*, px, rgb, size, uniform_list, App, Bounds, Context, FocusHandle, KeyDownEvent,
-    SharedString, Window, WindowBounds, WindowOptions,
+    canvas, div, prelude::*, px, rgb, size, uniform_list, App, Bounds, Context,
+    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, KeyDownEvent, Pixels,
+    SharedString, UTF16Selection, Window, WindowBounds, WindowOptions,
 };
 use gpui_platform::application;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -20,22 +25,26 @@ const TABLES: [&str; 12] = [
     "ledger", "equipment", "people", "customers", "templates",
 ];
 
-#[derive(Clone, Default)]
-struct Item {
-    code: String,
-    name: String,
-    uom: String,
-    group: String,
-    category: String,
-    spec: String,
-    disabled: bool,
+#[derive(Clone)]
+struct RowData {
+    cells: Vec<String>,
+    search: String,
+    dim: bool,
+}
+
+#[derive(Clone)]
+struct Module {
+    title: &'static str,
+    cols: Vec<(&'static str, f32)>,
+    rows: Rc<Vec<RowData>>,
 }
 
 #[derive(Default)]
 struct Data {
-    items: Vec<Item>,
+    modules: Vec<Option<Module>>, // 与 NAV 对齐，0 仪表台 / 11 设置为 None
+    basic: Vec<Module>,           // 人员 / 客户
     counts: Vec<(String, usize)>,
-    people: Vec<(String, String, bool)>, // 姓名, password_hash, disabled
+    people: Vec<(String, String, bool)>,
     db_path: String,
     error: String,
 }
@@ -48,9 +57,61 @@ fn db_path() -> PathBuf {
     exe.parent().unwrap_or(std::path::Path::new(".")).join("qd_erp.db")
 }
 
+fn s(v: &Value, k: &str) -> String {
+    match v.get(k) {
+        Some(Value::String(x)) => x.clone(),
+        Some(Value::Number(x)) => x.to_string(),
+        Some(Value::Bool(x)) => if *x { "是".into() } else { "否".into() },
+        _ => String::new(),
+    }
+}
+fn qty(v: &Value, k: &str) -> String {
+    let n = v.get(k).and_then(|x| x.as_f64()).unwrap_or(0.0);
+    fmt_qty(n)
+}
+fn fmt_qty(n: f64) -> String {
+    if n == n.trunc() {
+        format!("{}", n as i64)
+    } else {
+        let t = format!("{n:.4}");
+        t.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+fn purpose_cn(p: &str) -> String {
+    match p {
+        "Material Receipt" => "入库",
+        "Material Issue" => "出库",
+        "Material Transfer" => "调拨",
+        "Material Transfer for Manufacture" => "工单领料",
+        "Manufacture" => "工单完工",
+        "Material Return" => "退料",
+        other => other,
+    }
+    .to_string()
+}
+fn status_cn(p: &str) -> String {
+    match p {
+        "Not Started" => "未开工",
+        "In Process" => "生产中",
+        "Completed" => "已完成",
+        "Closed" => "已关闭",
+        "Cancelled" => "已取消",
+        "Submitted" => "已提交",
+        "Reversed" => "已冲销",
+        other => other,
+    }
+    .to_string()
+}
+
+fn row(cells: Vec<String>, dim: bool) -> RowData {
+    let search = cells.join(" ").to_lowercase();
+    RowData { cells, search, dim }
+}
+
 fn load_data() -> Data {
     let path = db_path();
     let mut d = Data { db_path: path.display().to_string(), ..Default::default() };
+    d.modules = (0..12).map(|_| None).collect();
     if !path.exists() {
         d.error = format!("未找到数据库 {}，请把本程序放到 Go 版 exe 同目录（与 qd_erp.db 同目录）再打开。", d.db_path);
         return d;
@@ -65,44 +126,162 @@ fn load_data() -> Data {
             return d;
         }
     };
+    let load = |t: &str| -> Vec<Value> {
+        let mut out = Vec::new();
+        if let Ok(mut stmt) = conn.prepare(&format!("SELECT v FROM {t} ORDER BY rowid")) {
+            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                for r in rows.flatten() {
+                    if let Ok(v) = serde_json::from_str::<Value>(&r) {
+                        out.push(v);
+                    }
+                }
+            }
+        }
+        out
+    };
+    let mut all: HashMap<&str, Vec<Value>> = HashMap::new();
     for t in TABLES {
-        let n: i64 = conn
-            .query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get(0))
-            .unwrap_or(0);
-        d.counts.push((t.to_string(), n as usize));
+        let rows = load(t);
+        d.counts.push((t.to_string(), rows.len()));
+        all.insert(t, rows);
     }
-    if let Ok(mut stmt) = conn.prepare("SELECT v FROM items ORDER BY rowid") {
-        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
-            for row in rows.flatten() {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&row) {
-                    let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
-                    d.items.push(Item {
-                        code: s("code"),
-                        name: s("name"),
-                        uom: s("uom"),
-                        group: s("group"),
-                        category: s("category"),
-                        spec: s("spec"),
-                        disabled: v.get("disabled").and_then(|x| x.as_bool()).unwrap_or(false),
-                    });
-                }
-            }
-        }
+    let item_name: HashMap<String, String> = all["items"]
+        .iter()
+        .map(|v| (s(v, "code"), s(v, "name")))
+        .collect();
+    let name_of = |code: &str| item_name.get(code).cloned().unwrap_or_default();
+
+    // 物料
+    d.modules[1] = Some(Module {
+        title: "物料",
+        cols: vec![("物料编码", 170.), ("物料名称", 430.), ("单位", 70.), ("物料组", 130.), ("类别", 130.), ("规格", 180.)],
+        rows: Rc::new(all["items"].iter().map(|v| row(vec![
+            s(v, "code"), s(v, "name"), s(v, "uom"), s(v, "group"), s(v, "category"), s(v, "spec"),
+        ], v.get("disabled").and_then(|x| x.as_bool()).unwrap_or(false))).collect()),
+    });
+    // 仓库
+    d.modules[2] = Some(Module {
+        title: "仓库",
+        cols: vec![("仓库名称", 260.), ("上级仓库", 220.), ("类型", 160.), ("汇总仓", 90.), ("状态", 90.)],
+        rows: Rc::new(all["warehouses"].iter().map(|v| {
+            let dis = v.get("disabled").and_then(|x| x.as_bool()).unwrap_or(false);
+            row(vec![s(v, "name"), s(v, "parent"), s(v, "type"),
+                if v.get("is_group").and_then(|x| x.as_bool()).unwrap_or(false) { "是".into() } else { "否".into() },
+                if dis { "停用".into() } else { "启用".into() }], dis)
+        }).collect()),
+    });
+    // 批次
+    d.modules[3] = Some(Module {
+        title: "批次",
+        cols: vec![("批号", 200.), ("物料编码", 170.), ("物料名称", 360.), ("生产日期", 120.), ("到期日", 120.), ("供应商", 180.)],
+        rows: Rc::new(all["batches"].iter().map(|v| row(vec![
+            s(v, "id"), s(v, "item_code"), name_of(&s(v, "item_code")),
+            s(v, "manufacturing_date"), s(v, "expiry_date"), s(v, "supplier"),
+        ], v.get("disabled").and_then(|x| x.as_bool()).unwrap_or(false))).collect()),
+    });
+    // BOM
+    d.modules[4] = Some(Module {
+        title: "BOM 物料清单",
+        cols: vec![("产品编码", 180.), ("产品名称", 380.), ("版本", 70.), ("状态", 90.), ("默认", 70.), ("子件行数", 90.), ("客户", 180.)],
+        rows: Rc::new(all["boms"].iter().map(|v| row(vec![
+            s(v, "item_code"), name_of(&s(v, "item_code")), s(v, "version"), s(v, "status"),
+            if v.get("is_default").and_then(|x| x.as_bool()).unwrap_or(false) { "是".into() } else { String::new() },
+            v.get("items").and_then(|x| x.as_array()).map(|a| a.len().to_string()).unwrap_or_default(),
+            s(v, "customer"),
+        ], !v.get("is_active").and_then(|x| x.as_bool()).unwrap_or(true))).collect()),
+    });
+    // 生产通知单
+    d.modules[5] = Some(Module {
+        title: "生产通知单",
+        cols: vec![("单号", 200.), ("客户", 220.), ("订单号", 180.), ("业务员", 100.), ("日期", 110.), ("产品行数", 90.), ("制表", 100.)],
+        rows: Rc::new(all["notices"].iter().map(|v| row(vec![
+            s(v, "id"), s(v, "customer"), s(v, "order_no"), s(v, "salesman"), s(v, "date"),
+            v.get("lines").and_then(|x| x.as_array()).map(|a| a.len().to_string()).unwrap_or_default(),
+            s(v, "maker"),
+        ], false)).collect()),
+    });
+    // 库存单据
+    d.modules[6] = Some(Module {
+        title: "库存单据",
+        cols: vec![("单号", 210.), ("类型", 110.), ("日期", 110.), ("状态", 90.), ("明细行数", 90.), ("工单", 190.), ("备注", 260.)],
+        rows: Rc::new(all["stock_entries"].iter().map(|v| row(vec![
+            s(v, "id"), purpose_cn(&s(v, "purpose")), s(v, "posting_date"), status_cn(&s(v, "status")),
+            v.get("details").and_then(|x| x.as_array()).map(|a| a.len().to_string()).unwrap_or_default(),
+            s(v, "work_order_id"), s(v, "remarks"),
+        ], s(v, "status") == "Reversed")).collect()),
+    });
+    // 库存结存：台账按物料×仓库×批次汇总
+    let batch_expiry: HashMap<String, String> = all["batches"]
+        .iter()
+        .map(|v| (s(v, "id"), s(v, "expiry_date")))
+        .collect();
+    let mut bin: HashMap<(String, String, String), f64> = HashMap::new();
+    for v in &all["ledger"] {
+        let key = (s(v, "item_code"), s(v, "warehouse"), s(v, "batch_no"));
+        *bin.entry(key).or_default() += v.get("actual_qty").and_then(|x| x.as_f64()).unwrap_or(0.0);
     }
-    if let Ok(mut stmt) = conn.prepare("SELECT v FROM people ORDER BY rowid") {
-        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
-            for row in rows.flatten() {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&row) {
-                    let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
-                    d.people.push((
-                        s("name"),
-                        s("password_hash"),
-                        v.get("disabled").and_then(|x| x.as_bool()).unwrap_or(false),
-                    ));
-                }
-            }
-        }
-    }
+    let mut bin_rows: Vec<RowData> = bin
+        .into_iter()
+        .filter(|(_, q)| *q != 0.0)
+        .map(|((code, wh, batch), q)| row(vec![
+            code.clone(), name_of(&code), wh, batch.clone(), fmt_qty(q),
+            batch_expiry.get(&batch).cloned().unwrap_or_default(),
+        ], false))
+        .collect();
+    bin_rows.sort_by(|a, b| a.cells[0].cmp(&b.cells[0]).then(a.cells[2].cmp(&b.cells[2])));
+    d.modules[7] = Some(Module {
+        title: "库存结存",
+        cols: vec![("物料编码", 180.), ("物料名称", 420.), ("仓库", 150.), ("批号", 190.), ("结存数量", 110.), ("到期日", 120.)],
+        rows: Rc::new(bin_rows),
+    });
+    // 库存台账：最近 500 条，倒序
+    let ledger = &all["ledger"];
+    let start = ledger.len().saturating_sub(500);
+    d.modules[8] = Some(Module {
+        title: "库存台账（最近500条）",
+        cols: vec![("时间", 160.), ("物料编码", 170.), ("物料名称", 340.), ("仓库", 140.), ("批号", 180.), ("数量", 90.), ("结存", 90.), ("凭证", 200.)],
+        rows: Rc::new(ledger[start..].iter().rev().map(|v| row(vec![
+            s(v, "posting_time"), s(v, "item_code"), name_of(&s(v, "item_code")), s(v, "warehouse"),
+            s(v, "batch_no"), qty(v, "actual_qty"), qty(v, "qty_after_transaction"), s(v, "voucher_no"),
+        ], false)).collect()),
+    });
+    // 设备
+    d.modules[9] = Some(Module {
+        title: "设备管理",
+        cols: vec![("设备编号", 130.), ("设备名称", 280.), ("类别", 110.), ("型号", 180.), ("状态", 90.), ("责任人", 110.), ("下次校准/保养", 140.)],
+        rows: Rc::new(all["equipment"].iter().map(|v| {
+            let next = if s(v, "kind") == "检验设备" { s(v, "next_calibration") } else { s(v, "next_maint") };
+            row(vec![s(v, "code"), s(v, "name"), s(v, "kind"), s(v, "model"), s(v, "status"),
+                s(v, "responsible"), next], s(v, "status") != "在用")
+        }).collect()),
+    });
+    // 基础信息：人员 / 客户
+    d.basic = vec![
+        Module {
+            title: "人员",
+            cols: vec![("姓名", 160.), ("部门", 160.), ("岗位", 160.), ("电话", 180.), ("状态", 90.)],
+            rows: Rc::new(all["people"].iter().map(|v| {
+                let dis = v.get("disabled").and_then(|x| x.as_bool()).unwrap_or(false);
+                row(vec![s(v, "name"), s(v, "dept"), s(v, "role"), s(v, "phone"),
+                    if dis { "停用".into() } else { "启用".into() }], dis)
+            }).collect()),
+        },
+        Module {
+            title: "客户",
+            cols: vec![("客户名称", 300.), ("联系人", 140.), ("电话", 180.), ("默认业务员", 130.), ("状态", 90.)],
+            rows: Rc::new(all["customers"].iter().map(|v| {
+                let dis = v.get("disabled").and_then(|x| x.as_bool()).unwrap_or(false);
+                row(vec![s(v, "name"), s(v, "contact"), s(v, "phone"), s(v, "salesman"),
+                    if dis { "停用".into() } else { "启用".into() }], dis)
+            }).collect()),
+        },
+    ];
+    d.modules[10] = d.basic.first().cloned();
+    d.people = all["people"]
+        .iter()
+        .map(|v| (s(v, "name"), s(v, "password_hash"),
+            v.get("disabled").and_then(|x| x.as_bool()).unwrap_or(false)))
+        .collect();
     d
 }
 
@@ -128,12 +307,14 @@ struct Erp {
     logged_in: bool,
     operator: String,
     nav: usize,
+    basic_tab: usize,
     name_input: String,
     password_input: String,
     search: String,
     filtered: Rc<Vec<usize>>,
     focus_field: Field,
     focus: FocusHandle,
+    marked_range: Option<Range<usize>>,
     message: String,
 }
 
@@ -141,40 +322,58 @@ impl Erp {
     fn new(cx: &mut Context<Self>) -> Self {
         let data = Rc::new(load_data());
         let need_login = data.people.iter().any(|(_, h, dis)| !h.is_empty() && !dis);
-        let filtered = Rc::new((0..data.items.len()).collect());
         Self {
             logged_in: !need_login && data.error.is_empty(),
             operator: String::new(),
             nav: 0,
+            basic_tab: 0,
             name_input: String::new(),
             password_input: String::new(),
             search: String::new(),
-            filtered,
+            filtered: Rc::new(Vec::new()),
             focus_field: Field::Name,
             focus: cx.focus_handle(),
+            marked_range: None,
             message: data.error.clone(),
             data,
         }
     }
 
+    fn current_module(&self) -> Option<&Module> {
+        if self.nav == 10 {
+            self.data.basic.get(self.basic_tab)
+        } else {
+            self.data.modules.get(self.nav).and_then(|m| m.as_ref())
+        }
+    }
+
     fn refilter(&mut self) {
         let q = self.search.trim().to_lowercase();
-        let idx: Vec<usize> = self
-            .data
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(_, it)| {
-                q.is_empty()
-                    || it.code.to_lowercase().contains(&q)
-                    || it.name.to_lowercase().contains(&q)
-                    || it.group.contains(&q)
-                    || it.category.contains(&q)
-                    || it.spec.to_lowercase().contains(&q)
-            })
-            .map(|(i, _)| i)
-            .collect();
+        let idx: Vec<usize> = match self.current_module() {
+            Some(m) => m
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| q.is_empty() || r.search.contains(&q))
+                .map(|(i, _)| i)
+                .collect(),
+            None => Vec::new(),
+        };
         self.filtered = Rc::new(idx);
+    }
+
+    fn field_text(&mut self) -> &mut String {
+        match self.focus_field {
+            Field::Name => &mut self.name_input,
+            Field::Password => &mut self.password_input,
+            Field::Search => &mut self.search,
+        }
+    }
+
+    fn after_text_change(&mut self) {
+        if self.focus_field == Field::Search {
+            self.refilter();
+        }
     }
 
     fn try_login(&mut self) {
@@ -193,18 +392,16 @@ impl Erp {
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        let ks = &ev.keystroke;
-        let target = match self.focus_field {
-            Field::Name => &mut self.name_input,
-            Field::Password => &mut self.password_input,
-            Field::Search => &mut self.search,
-        };
-        match ks.key.as_str() {
+        // 文本输入（含中文 IME 组字提交）走 EntityInputHandler，这里只处理功能键
+        match ev.keystroke.key.as_str() {
             "backspace" => {
-                target.pop();
+                if self.marked_range.is_none() {
+                    self.field_text().pop();
+                    self.after_text_change();
+                }
             }
             "enter" => {
-                if !self.logged_in {
+                if !self.logged_in && self.marked_range.is_none() {
                     if self.focus_field == Field::Name {
                         self.focus_field = Field::Password;
                     } else {
@@ -219,16 +416,7 @@ impl Erp {
                     Field::Search => Field::Search,
                 };
             }
-            _ => {
-                if let Some(ch) = &ks.key_char {
-                    if !ks.modifiers.control && !ks.modifiers.platform {
-                        target.push_str(ch);
-                    }
-                }
-            }
-        }
-        if self.focus_field == Field::Search {
-            self.refilter();
+            _ => {}
         }
         cx.notify();
     }
@@ -242,6 +430,8 @@ impl Erp {
         } else {
             value.to_string()
         };
+        let entity: Entity<Self> = cx.entity();
+        let focus = self.focus.clone();
         div()
             .flex()
             .flex_col()
@@ -250,6 +440,7 @@ impl Erp {
             .child(
                 div()
                     .id(SharedString::from(format!("input-{label}")))
+                    .relative()
                     .h(px(38.))
                     .px_3()
                     .flex()
@@ -259,9 +450,26 @@ impl Erp {
                     .border_color(if active { rgb(0x2563eb) } else { rgb(0xd4dce6) })
                     .bg(rgb(0xffffff))
                     .text_color(if value.is_empty() { rgb(0x9aa8ba) } else { rgb(0x17233a) })
-                    .child(shown)
+                    .child(div().whitespace_nowrap().overflow_hidden().child(shown))
+                    .when(active, |d| {
+                        d.child(
+                            canvas(
+                                |_, _, _| {},
+                                move |bounds, _, window, cx| {
+                                    window.handle_input(
+                                        &focus,
+                                        ElementInputHandler::new(bounds, entity.clone()),
+                                        cx,
+                                    );
+                                },
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.focus_field = field;
+                        this.marked_range = None;
                         window.focus(&this.focus, cx);
                         cx.notify();
                     })),
@@ -286,7 +494,7 @@ impl Erp {
                     .flex_col()
                     .gap_4()
                     .child(div().text_2xl().font_weight(gpui::FontWeight::BOLD).child("荃鼎制造库存 ERP"))
-                    .child(div().text_sm().text_color(rgb(0x5b6b7f)).child("Rust + GPUI 原生版 v0.1.0（原型验证）"))
+                    .child(div().text_sm().text_color(rgb(0x5b6b7f)).child("Rust + GPUI 原生版 v0.2.0（只读）"))
                     .child(self.input_box(Field::Name, "姓名", &self.name_input.clone(), "输入姓名", cx))
                     .child(self.input_box(Field::Password, "登录密码", &self.password_input.clone(), "输入密码", cx))
                     .when(!self.message.is_empty(), |d| {
@@ -342,16 +550,30 @@ impl Erp {
                 })),
             )
             .child(div().text_sm().text_color(rgb(0x5b6b7f)).child(format!(
-                "数据只读接 {}，本版为 GPUI 路线验证，未写回生产数据。",
+                "数据只读接 {}，GPUI 版暂不写回生产数据，录入请用 Go 版。",
                 self.data.db_path
             )))
     }
 
-    fn render_items(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let items = self.data.items.clone();
+    fn render_module(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let Some(module) = self.current_module().cloned() else {
+            return div().child("暂无数据").into_any_element();
+        };
+        let rows = module.rows.clone();
+        let cols = module.cols.clone();
         let filtered = self.filtered.clone();
         let total = filtered.len();
-        div()
+        let cell = |text: String, w: f32| {
+            div()
+                .w(px(w))
+                .flex_none()
+                .pr_2()
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis()
+                .child(text)
+        };
+        let mut root = div()
             .flex()
             .flex_col()
             .gap_3()
@@ -361,10 +583,32 @@ impl Erp {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .child(div().text_xl().font_weight(gpui::FontWeight::BOLD).child("物料"))
-                    .child(div().text_sm().text_color(rgb(0x5b6b7f)).child(format!("共 {total} 条（虚拟滚动）"))),
-            )
-            .child(self.input_box(Field::Search, "搜索编码 / 名称 / 物料组 / 类别 / 规格", &self.search.clone(), "输入关键词即时过滤", cx))
+                    .child(div().text_xl().font_weight(gpui::FontWeight::BOLD).child(module.title))
+                    .child(div().text_sm().text_color(rgb(0x5b6b7f)).child(format!("共 {total} 条 · 只读"))),
+            );
+        if self.nav == 10 {
+            root = root.child(
+                div().flex().gap_2().children(["人员", "客户"].iter().enumerate().map(|(i, name)| {
+                    div()
+                        .id(SharedString::from(format!("basic-tab-{i}")))
+                        .px_4()
+                        .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .bg(if self.basic_tab == i { rgb(0x2563eb) } else { rgb(0xe8eef7) })
+                        .text_color(if self.basic_tab == i { rgb(0xffffff) } else { rgb(0x17233a) })
+                        .child(name.to_string())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.basic_tab = i;
+                            this.search.clear();
+                            this.refilter();
+                            window.focus(&this.focus, cx);
+                            cx.notify();
+                        }))
+                })),
+            );
+        }
+        root.child(self.input_box(Field::Search, "搜索", &self.search.clone(), "输入关键词即时过滤（支持中文）", cx))
             .child(
                 div()
                     .flex()
@@ -374,50 +618,183 @@ impl Erp {
                     .bg(rgb(0xe8eef7))
                     .text_sm()
                     .font_weight(gpui::FontWeight::BOLD)
-                    .child(div().w(px(180.)).child("物料编码"))
-                    .child(div().flex_1().child("物料名称"))
-                    .child(div().w(px(70.)).child("单位"))
-                    .child(div().w(px(140.)).child("物料组"))
-                    .child(div().w(px(180.)).child("类别"))
-                    .child(div().w(px(160.)).child("规格")),
+                    .overflow_hidden()
+                    .children(cols.iter().map(|(name, w)| cell(name.to_string(), *w))),
             )
             .child(
-                uniform_list("items-list", total, move |range, _window, _cx| {
-                    range
-                        .map(|row| {
-                            let it = &items[filtered[row]];
-                            div()
-                                .flex()
-                                .items_center()
-                                .px_3()
-                                .h(px(34.))
-                                .border_b_1()
-                                .border_color(rgb(0xeef2f7))
-                                .bg(if row % 2 == 0 { rgb(0xffffff) } else { rgb(0xf7fafc) })
-                                .text_sm()
-                                .text_color(if it.disabled { rgb(0x9aa8ba) } else { rgb(0x17233a) })
-                                .child(div().w(px(180.)).child(it.code.clone()))
-                                .child(div().flex_1().child(it.name.clone()))
-                                .child(div().w(px(70.)).child(it.uom.clone()))
-                                .child(div().w(px(140.)).child(it.group.clone()))
-                                .child(div().w(px(180.)).child(it.category.clone()))
-                                .child(div().w(px(160.)).child(it.spec.clone()))
-                        })
-                        .collect()
-                })
+                uniform_list(
+                    SharedString::from(format!("list-{}-{}", self.nav, self.basic_tab)),
+                    total,
+                    move |range, _window, _cx| {
+                        range
+                            .map(|r| {
+                                let row = &rows[filtered[r]];
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .px_3()
+                                    .h(px(34.))
+                                    .overflow_hidden()
+                                    .border_b_1()
+                                    .border_color(rgb(0xeef2f7))
+                                    .bg(if r % 2 == 0 { rgb(0xffffff) } else { rgb(0xf7fafc) })
+                                    .text_sm()
+                                    .text_color(if row.dim { rgb(0x9aa8ba) } else { rgb(0x17233a) })
+                                    .children(row.cells.iter().zip(cols.iter()).map(|(text, (_, w))| {
+                                        div()
+                                            .w(px(*w))
+                                            .flex_none()
+                                            .pr_2()
+                                            .whitespace_nowrap()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .child(text.clone())
+                                    }))
+                            })
+                            .collect()
+                    },
+                )
                 .flex_1(),
             )
+            .into_any_element()
     }
 
-    fn render_placeholder(&self) -> impl IntoElement {
+    fn render_settings(&self) -> impl IntoElement {
         div()
             .flex()
             .flex_col()
             .gap_3()
-            .child(div().text_xl().font_weight(gpui::FontWeight::BOLD).child(NAV[self.nav]))
+            .child(div().text_xl().font_weight(gpui::FontWeight::BOLD).child("模型与设置"))
+            .child(div().text_color(rgb(0x5b6b7f)).child(format!("数据库（只读）：{}", self.data.db_path)))
             .child(div().text_color(rgb(0x5b6b7f)).child(
-                "本模块在 GPUI 版尚未实现（v0.1.0 只验证登录、框架、仪表台与物料列表）。生产使用请继续用 Go 版。",
+                "GPUI 版 v0.2.0 为只读查看版：全模块列表与搜索已补齐，录入、单据、模板与导出仍在 Go 版操作。",
             ))
+    }
+}
+
+// ---------- IME 中文输入（GPUI EntityInputHandler） ----------
+fn utf16_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+fn byte_from_utf16(s: &str, utf16_off: usize) -> usize {
+    let mut count = 0;
+    for (i, ch) in s.char_indices() {
+        if count >= utf16_off {
+            return i;
+        }
+        count += ch.len_utf16();
+    }
+    s.len()
+}
+
+impl EntityInputHandler for Erp {
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        _adjusted: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let text = self.field_text().clone();
+        let start = byte_from_utf16(&text, range.start);
+        let end = byte_from_utf16(&text, range.end).max(start);
+        Some(text[start..end].to_string())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let len = utf16_len(self.field_text());
+        Some(UTF16Selection { range: len..len, reversed: false })
+    }
+
+    fn marked_text_range(&self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<Range<usize>> {
+        self.marked_range.clone()
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+        self.marked_range = None;
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cur = self.field_text().clone();
+        let (start, end) = match range {
+            Some(r) => (byte_from_utf16(&cur, r.start), byte_from_utf16(&cur, r.end)),
+            None => match &self.marked_range {
+                Some(m) => (m.start.min(cur.len()), m.end.min(cur.len())),
+                None => (cur.len(), cur.len()),
+            },
+        };
+        let end = end.max(start).min(cur.len());
+        let start = start.min(end);
+        let new = format!("{}{}{}", &cur[..start], text, &cur[end..]);
+        *self.field_text() = new;
+        self.marked_range = None;
+        self.after_text_change();
+        window.notify_text_input_changed(&self.focus);
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        new_text: &str,
+        _new_selected: Option<Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cur = self.field_text().clone();
+        let (start, end) = match range {
+            Some(r) => (byte_from_utf16(&cur, r.start), byte_from_utf16(&cur, r.end)),
+            None => match &self.marked_range {
+                Some(m) => (m.start.min(cur.len()), m.end.min(cur.len())),
+                None => (cur.len(), cur.len()),
+            },
+        };
+        let end = end.max(start).min(cur.len());
+        let start = start.min(end);
+        let new = format!("{}{}{}", &cur[..start], new_text, &cur[end..]);
+        *self.field_text() = new;
+        self.marked_range = if new_text.is_empty() {
+            None
+        } else {
+            Some(start..start + new_text.len())
+        };
+        self.after_text_change();
+        window.notify_text_input_changed(&self.focus);
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        // IME 候选窗定位到输入框下方
+        Some(Bounds::new(
+            gpui::point(element_bounds.left(), element_bounds.bottom()),
+            size(px(1.), px(1.)),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: gpui::Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        Some(utf16_len(self.field_text()))
     }
 }
 
@@ -456,9 +833,10 @@ impl Render for Erp {
                     .child(name.to_string())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.nav = i;
-                        if i == 1 {
-                            this.focus_field = Field::Search;
-                        }
+                        this.search.clear();
+                        this.marked_range = None;
+                        this.focus_field = Field::Search;
+                        this.refilter();
                         window.focus(&this.focus, cx);
                         cx.notify();
                     }))
@@ -468,11 +846,11 @@ impl Render for Erp {
                 "操作人：{}",
                 if self.operator.is_empty() { "（未设密码）" } else { &self.operator }
             )))
-            .child(div().px_2().text_xs().text_color(rgb(0x8fa6c4)).child("GPUI v0.1.0 原型"));
+            .child(div().px_2().text_xs().text_color(rgb(0x8fa6c4)).child("GPUI v0.2.0 只读版"));
         let content = match nav {
             0 => self.render_dashboard().into_any_element(),
-            1 => self.render_items(cx).into_any_element(),
-            _ => self.render_placeholder().into_any_element(),
+            11 => self.render_settings().into_any_element(),
+            _ => self.render_module(cx),
         };
         root.flex()
             .child(sidebar)
@@ -483,7 +861,6 @@ impl Render for Erp {
 
 fn main() {
     application().run(|cx: &mut App| {
-        // 使用 Windows 自带微软雅黑显示中文
         let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
         cx.open_window(
             WindowOptions {
