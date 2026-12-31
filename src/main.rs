@@ -1,8 +1,9 @@
-// 荃鼎制造库存 ERP — Rust + GPUI 原生版 v0.6.0
+// 荃鼎制造库存 ERP — Rust + GPUI 原生版 v0.7.0（最后一批：模板/导出打印/导入导出/备份/预警）
 // 与 Go 版共用 qd_erp.db（每集合一张表 k/v JSON 行）。
-// v0.6.0：主数据/批次/库存单据/BOM 可写 + 生产通知单新建/编辑/删除/上下两栏纸面
-// SZQD-F-069/逐行生成工单（所选或默认 BOM、无 BOM 手工需求）+ 工单领料/分批完工/
-// 取消关闭退料/删除（照 Go 版，台账只追加）。
+// v0.6.0：主数据/批次/库存单据/BOM 可写 + 生产通知单/工单全流程（照 Go 版，台账只追加）。
+// v0.7.0：四张表单模板上下两栏编辑（参数锁定）、通知单/BOM Excel 导出与 PDF 打印、
+// 期初/物料 CSV 导入、台账/结存/物料 CSV 导出、备份恢复清空演示、仪表台预警、
+// 预置补齐（种子库 qd_erp_seed.db 运行时读取，不进公开仓库）。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use gpui::{
@@ -17,6 +18,9 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
+
+mod v070;
+use v070::*;
 
 const NAV: [&str; 12] = [
     "仪表台", "物料", "仓库", "批次", "BOM", "生产通知单", "库存单据", "库存结存", "库存台账",
@@ -340,7 +344,7 @@ fn check_password(pw: &str, stored: &str) -> bool {
     hex::encode(h.finalize()) == hash_hex
 }
 
-#[derive(PartialEq, Clone, Copy)]
+#[derive(PartialEq, Clone, Copy, Debug)]
 enum Field {
     Name,
     Password,
@@ -357,6 +361,8 @@ enum Field {
     WoAdd(usize), // 0编码 1名称 2数量
     WoTransfer(usize), // 需求行本次领料数量
     WoFinish(usize), // 0完工数量 1成品批号 2到期日
+    Tpl(usize), // 模板编辑文本框序号（v070 tpl_texts）
+    Path, // 导入/恢复文件路径
 }
 
 #[derive(Clone, Default)]
@@ -403,6 +409,11 @@ struct Erp {
     wo_add: Option<WoAddUi>,
     wo_confirm: String,
     wo_error: String,
+    tpl_sel: String,
+    tpl_work: Option<Value>,
+    tpl_texts: Vec<String>,
+    path_input: String,
+    settings_confirm: String,
     notice: String,
     logged_in: bool,
     operator: String,
@@ -420,7 +431,7 @@ struct Erp {
 
 impl Erp {
     fn new(cx: &mut Context<Self>) -> Self {
-        let data = load_data();
+        let (data, startup_note) = startup_prepare(load_data());
         let need_login = data.people.iter().any(|(_, h, dis)| !h.is_empty() && !dis);
         Self {
             logged_in: !need_login && data.error.is_empty(),
@@ -434,7 +445,7 @@ impl Erp {
             focus_field: Field::Name,
             focus: cx.focus_handle(),
             marked_range: None,
-            message: data.error.clone(),
+            message: if data.error.is_empty() { startup_note.clone() } else { data.error.clone() },
             form: None,
             se_form: None,
             se_detail: None,
@@ -456,7 +467,12 @@ impl Erp {
             wo_add: None,
             wo_confirm: String::new(),
             wo_error: String::new(),
-            notice: String::new(),
+            tpl_sel: String::new(),
+            tpl_work: None,
+            tpl_texts: vec![String::new(); 400],
+            path_input: String::new(),
+            settings_confirm: String::new(),
+            notice: startup_note,
             data,
         }
     }
@@ -578,6 +594,13 @@ impl Erp {
                 },
                 None => &mut self.search,
             },
+            Field::Tpl(i) => {
+                if i >= self.tpl_texts.len() {
+                    self.tpl_texts.resize(i + 1, String::new());
+                }
+                &mut self.tpl_texts[i]
+            }
+            Field::Path => &mut self.path_input,
             Field::Se(i, k) => {
                 let ok = self.se_form.as_ref().map(|f| i < f.lines.len()).unwrap_or(false);
                 if !ok {
@@ -607,6 +630,9 @@ impl Erp {
     fn after_text_change(&mut self) {
         if self.focus_field == Field::Search {
             self.refilter();
+        }
+        if let Field::Tpl(i) = self.focus_field {
+            self.tpl_sync_text(i);
         }
     }
 
@@ -660,6 +686,8 @@ impl Erp {
                     Field::WoAdd(k) => Field::WoAdd((k + 1).min(2)),
                     Field::WoTransfer(i) => Field::WoTransfer(i + 1),
                     Field::WoFinish(k) => Field::WoFinish((k + 1).min(2)),
+                    Field::Tpl(i) => Field::Tpl(i + 1),
+                    Field::Path => Field::Path,
                 };
             }
             _ => {}
@@ -685,7 +713,7 @@ impl Erp {
             .child(div().text_sm().text_color(rgb(0x5b6b7f)).child(label.to_string()))
             .child(
                 div()
-                    .id(SharedString::from(format!("input-{label}")))
+                    .id(SharedString::from(format!("input-{label}-{field:?}")))
                     .relative()
                     .h(px(38.))
                     .px_3()
@@ -1704,7 +1732,7 @@ impl Erp {
                     .flex_col()
                     .gap_4()
                     .child(div().text_2xl().font_weight(gpui::FontWeight::BOLD).child("荃鼎制造库存 ERP"))
-                    .child(div().text_sm().text_color(rgb(0x5b6b7f)).child("Rust + GPUI 原生版 v0.6.0"))
+                    .child(div().text_sm().text_color(rgb(0x5b6b7f)).child("Rust + GPUI 原生版 v0.7.0"))
                     .child(self.input_box(Field::Name, "姓名", &self.name_input.clone(), "输入姓名", cx))
                     .child(self.input_box(Field::Password, "登录密码", &self.password_input.clone(), "输入密码", cx))
                     .when(!self.message.is_empty(), |d| {
@@ -1729,40 +1757,6 @@ impl Erp {
                     )
                     .child(div().text_xs().text_color(rgb(0x9aa8ba)).child(format!("数据库：{}", self.data.db_path))),
             )
-    }
-
-    fn render_dashboard(&self) -> impl IntoElement {
-        let label = |t: &str| -> &'static str { match t {
-            "items" => "物料", "warehouses" => "仓库", "batches" => "批次", "boms" => "BOM",
-            "notices" => "生产通知单", "work_orders" => "工单", "stock_entries" => "库存单据",
-            "ledger" => "库存台账", "equipment" => "设备", "people" => "人员",
-            "customers" => "客户", "templates" => "表单模板", _ => "其他",
-        } };
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(div().text_xl().font_weight(gpui::FontWeight::BOLD).child("仪表台"))
-            .child(
-                div().flex().flex_wrap().gap_3().children(self.data.counts.iter().map(|(t, n)| {
-                    div()
-                        .w(px(160.))
-                        .p_4()
-                        .rounded_lg()
-                        .bg(rgb(0xffffff))
-                        .border_1()
-                        .border_color(rgb(0xe2e8f2))
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(div().text_sm().text_color(rgb(0x5b6b7f)).child(label(t)))
-                        .child(div().text_2xl().font_weight(gpui::FontWeight::BOLD).child(n.to_string()))
-                })),
-            )
-            .child(div().text_sm().text_color(rgb(0x5b6b7f)).child(format!(
-                "与 Go 版共用数据库 {}：物料/仓库/批次/人员/客户/设备可写，库存单据可入库/出库/调拨/冲销，BOM 可新建/编辑/定版/升版/子件展开，生产通知单可新建/编辑/生成工单，工单可领料/分批完工/取消关闭退料。",
-                self.data.db_path
-            )))
     }
 
     fn render_module(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -1801,7 +1795,7 @@ impl Erp {
                         "共 {total} 条{}",
                         if self.nav == 6 { " · 点行看明细/冲销" }
                         else if self.writable().is_some() { " · 点行编辑" }
-                        else { " · 只读（下一批可写）" }
+                        else { " · 只读" }
                     )))
                     .when(self.writable().is_some(), |d| {
                         let (_, perm, name) = self.writable().unwrap();
@@ -1817,6 +1811,24 @@ impl Erp {
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_form(None);
                                     window.focus(&this.focus, cx);
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .when([1usize, 7, 8].contains(&self.nav), |d| {
+                        let kind = match self.nav {
+                            1 => "items.csv", 7 => "bin.csv", _ => "ledger.csv",
+                        };
+                        d.child(
+                            div()
+                                .id("module-export-csv")
+                                .px_4().py_1().rounded_md()
+                                .bg(rgb(0xe8eef7))
+                                .text_color(rgb(0x17233a))
+                                .cursor_pointer()
+                                .child("导出 CSV")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.export_csv_file(kind);
                                     cx.notify();
                                 })),
                         )
@@ -1852,7 +1864,7 @@ impl Erp {
         }
         if self.nav == 10 {
             root = root.child(
-                div().flex().gap_2().children(["人员", "客户"].iter().enumerate().map(|(i, name)| {
+                div().flex().gap_2().children(["人员", "客户", "表单模板"].iter().enumerate().map(|(i, name)| {
                     div()
                         .id(SharedString::from(format!("basic-tab-{i}")))
                         .px_4()
@@ -1942,17 +1954,6 @@ impl Erp {
             .into_any_element()
     }
 
-    fn render_settings(&self) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(div().text_xl().font_weight(gpui::FontWeight::BOLD).child("模型与设置"))
-            .child(div().text_color(rgb(0x5b6b7f)).child(format!("数据库：{}", self.data.db_path)))
-            .child(div().text_color(rgb(0x5b6b7f)).child(
-                "GPUI 版 v0.6.0：主数据/批次/库存单据/BOM 可写，生产通知单新建/编辑/删除、上下两栏纸面 SZQD-F-069（标题 22 号、其余 10 号、部门确认固定格式、审核/制表签名调用）、逐行生成工单（所选/默认 BOM、无 BOM 手工需求、直接子件或多级展开、标准领料或直接消耗），工单领料/分批完工/取消关闭退料/删除走只追加台账，与 Go 版共用同一数据库；保存前自动备份到 backup/，检测到 Go 版改动先刷新不覆盖。模板编辑与导出仍在 Go 版。",
-            ))
-    }
 }
 
 // ---------- BOM（v0.5.0，逐条对齐 Go 版 main.go / index.html / xlsx.go） ----------
@@ -3141,8 +3142,12 @@ impl Erp {
     /// 客户/产品编码/产品名称、表头序号/物料编码/物料名称/单位/单件用量/备注、
     /// 编制/审核/批准、页脚表单编号（模板 form_no，默认 QP-032 FM060）。不显示金额。
     fn render_bom_paper(&self, bom: &Value, prod: &Value) -> gpui::AnyElement {
-        let tpl = rows_of(&self.data.raw, "templates").iter()
-            .find(|t| s(t, "kind") == "bom").cloned();
+        self.render_bom_paper_tpl(bom, prod, None)
+    }
+    fn render_bom_paper_tpl(&self, bom: &Value, prod: &Value,
+                            tpl_override: Option<&Value>) -> gpui::AnyElement {
+        let tpl = Some(tpl_override.cloned()
+            .unwrap_or_else(|| template_of(&self.data.raw, "bom")));
         let title = tpl.as_ref().map(|t| s(t, "title"))
             .filter(|t| !t.is_empty()).unwrap_or_else(|| "BOM物料清单".into());
         let form_no = tpl.as_ref().map(|t| s(t, "form_no"))
@@ -3450,6 +3455,20 @@ impl Erp {
                         this.bom_explode = Some(id_exp.clone());
                         this.focus_field = Field::BomExplodeQty;
                         window.focus(&this.focus, cx);
+                        cx.notify();
+                    })));
+                let id_xlsx = id.clone();
+                bar = bar.child(self.bom_btn("bom-export-xlsx".into(),
+                    "导出 Excel".into(), 0xe8eef7, 0x17233a)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.export_bom(&id_xlsx, false);
+                        cx.notify();
+                    })));
+                let id_pdf = id.clone();
+                bar = bar.child(self.bom_btn("bom-export-pdf".into(),
+                    "导出 PDF 打印".into(), 0xe8eef7, 0x17233a)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.export_bom(&id_pdf, true);
                         cx.notify();
                     })));
                 let id_tgl = id.clone();
@@ -4753,8 +4772,12 @@ impl Erp {
     /// 其他文字全 10 号（13.33px，仅限通知单）；部门确认固定格式两行不填写打印签名；
     /// 审核/制表签名调用；页脚公司 + 表单编号。列/信息栏/显隐照模板。
     fn render_notice_paper(&self, n: &Value) -> gpui::AnyElement {
-        let tpl = rows_of(&self.data.raw, "templates").iter()
-            .find(|t| s(t, "kind") == "notice").cloned();
+        self.render_notice_paper_tpl(n, None)
+    }
+    fn render_notice_paper_tpl(&self, n: &Value,
+                               tpl_override: Option<&Value>) -> gpui::AnyElement {
+        let tpl = Some(tpl_override.cloned()
+            .unwrap_or_else(|| template_of(&self.data.raw, "notice")));
         let tget = |k: &str, dflt: &str| tpl.as_ref().map(|t| s(t, k))
             .filter(|v| !v.is_empty()).unwrap_or_else(|| dflt.into());
         let tshow = |k: &str| tpl.as_ref().map(|t| t.get(k)
@@ -5050,6 +5073,20 @@ impl Erp {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_notice_edit(&id_edit);
                         window.focus(&this.focus, cx);
+                        cx.notify();
+                    })));
+                let id_xlsx = id.clone();
+                bar = bar.child(self.bom_btn("notice-export-xlsx".into(),
+                    "导出 Excel".into(), 0xe8eef7, 0x17233a)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.export_notice(&id_xlsx, false);
+                        cx.notify();
+                    })));
+                let id_pdf = id.clone();
+                bar = bar.child(self.bom_btn("notice-export-pdf".into(),
+                    "导出 PDF 打印".into(), 0xe8eef7, 0x17233a)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.export_notice(&id_pdf, true);
                         cx.notify();
                     })));
                 if can_gen {
@@ -6531,6 +6568,11 @@ fn hash_password(pw: &str) -> String {
 /// 保存：并发检测 -> 写前每日备份 -> 事务增量写（同 Go 版）
 fn save_data(data: &Data, new_raw: &HashMap<String, Vec<Value>>,
              counters: &serde_json::Map<String, Value>) -> Result<HashMap<String, HashMap<String, String>>, String> {
+    save_data_company(data, new_raw, counters, &data.company.clone())
+}
+fn save_data_company(data: &Data, new_raw: &HashMap<String, Vec<Value>>,
+             counters: &serde_json::Map<String, Value>, company: &str)
+             -> Result<HashMap<String, HashMap<String, String>>, String> {
     let path = db_path();
     let mut conn = rusqlite::Connection::open(&path).map_err(|e| format!("打开数据库失败：{e}"))?;
     conn.busy_timeout(std::time::Duration::from_millis(5000)).ok();
@@ -6595,7 +6637,7 @@ fn save_data(data: &Data, new_raw: &HashMap<String, Vec<Value>>,
         new_hashes.insert(t.to_string(), cur);
     }
     let counters_text = serde_json::to_string(&Value::Object(counters.clone())).unwrap_or_default();
-    for (k, v) in [("company", data.company.clone()), ("counters", counters_text)] {
+    for (k, v) in [("company", company.to_string()), ("counters", counters_text)] {
         tx.execute(
             "INSERT INTO meta(k,v) VALUES(?1,?2) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
             rusqlite::params![k, v],
@@ -6822,12 +6864,13 @@ impl Render for Erp {
                 "操作人：{}",
                 if self.operator.is_empty() { "（未设密码）" } else { &self.operator }
             )))
-            .child(div().px_2().text_xs().text_color(rgb(0x8fa6c4)).child("GPUI v0.6.0 通知单/工单可写"));
+            .child(div().px_2().text_xs().text_color(rgb(0x8fa6c4)).child("GPUI v0.7.0 模板/导出/备份"));
         let content = match nav {
             0 => self.render_dashboard().into_any_element(),
             4 => self.render_boms(cx),
             5 => self.render_notices(cx),
-            11 => self.render_settings().into_any_element(),
+            10 if self.basic_tab == 2 => self.render_templates(cx),
+            11 => self.render_settings(cx),
             _ => self.render_module(cx),
         };
         let form_overlay = if self.notice_form.is_some() {
@@ -7715,6 +7758,265 @@ mod tests {
         let bak = db_path().parent().unwrap().join("backup")
             .join(format!("qd_erp_{}.db", today_str()));
         assert!(bak.exists(), "backup missing");
+    }
+
+    fn zip_entry(data: &[u8], name: &str) -> String {
+        let mut i = 0usize;
+        while i + 30 <= data.len() && &data[i..i + 4] == b"PK\x03\x04" {
+            let size = u32::from_le_bytes(data[i + 18..i + 22].try_into().unwrap()) as usize;
+            let nlen = u16::from_le_bytes(data[i + 26..i + 28].try_into().unwrap()) as usize;
+            let elen = u16::from_le_bytes(data[i + 28..i + 30].try_into().unwrap()) as usize;
+            let fname = String::from_utf8_lossy(&data[i + 30..i + 30 + nlen]).to_string();
+            let start = i + 30 + nlen + elen;
+            if fname == name {
+                return String::from_utf8_lossy(&data[start..start + size]).to_string();
+            }
+            i = start + size;
+        }
+        panic!("zip entry {name} not found");
+    }
+
+    #[test]
+    fn final_flow() {
+        let (mut raw, mut counters) = wo_synth();
+        raw.insert("templates".into(), default_templates());
+        // BOM：BOX 1/25 分数用量 + SEMI 子件展开
+        let sub_id = save_bom(&mut raw, None, None,
+            &bi("SEMI", "", true, vec![bl("RM-A", 0.02, 0.0, "原材料仓", "")])).unwrap();
+        finalize_bom(&mut raw, &sub_id).unwrap();
+        let bom_id = save_bom(&mut raw, None, None,
+            &bi("FG", "测试客户", true, vec![
+                bl("BOX", 0.04, 0.0, "包材仓", "一盒装25PCS"),
+                bl("SEMI", 1.0, 0.0, "在制仓", ""),
+            ])).unwrap();
+        finalize_bom(&mut raw, &bom_id).unwrap();
+        let nid = save_notice(&mut raw, &mut counters, None,
+            &ni("测试客户", vec![nl("FG", 200.0)])).unwrap();
+        let notice = find_in(&raw, "notices", "id", &nid).unwrap().clone();
+        let bom = bom_of(&raw, &bom_id);
+
+        // 1) 模板编辑：改页面/边距/栏目/列宽，参数与版本锁定
+        let mut work = template_of(&raw, "notice");
+        {
+            let o = work.as_object_mut().unwrap();
+            o.insert("page_size".into(), Value::String("针式241二等分(241×140)".into()));
+            o.insert("margin_left".into(), serde_json::json!(8));
+            o.insert("margin_right".into(), serde_json::json!(8));
+            o.insert("margin_top".into(), serde_json::json!(6));
+            o.insert("margin_bottom".into(), serde_json::json!(6));
+            o.insert("version".into(), Value::String("改版作弊".into()));
+            let cols = o.get_mut("cols").unwrap().as_array_mut().unwrap();
+            cols[0].as_object_mut().unwrap()
+                .insert("field".into(), Value::String("custom".into()));
+            cols[0].as_object_mut().unwrap()
+                .insert("custom".into(), Value::String("作弊文字".into()));
+            cols[2].as_object_mut().unwrap()
+                .insert("header".into(), Value::String("产品名（改）".into()));
+            cols[3].as_object_mut().unwrap()
+                .insert("width".into(), serde_json::json!(90));
+            let infos = o.get_mut("infos").unwrap().as_array_mut().unwrap();
+            infos[0].as_object_mut().unwrap()
+                .insert("label".into(), Value::String("客户（改）".into()));
+            infos[0].as_object_mut().unwrap()
+                .insert("field".into(), Value::String("custom".into()));
+        }
+        let saved = save_template(&mut raw, &work).unwrap();
+        assert_eq!(s(&saved, "version"), "A/0", "表单版本锁定不显示不改");
+        let cols = saved.get("cols").unwrap().as_array().unwrap();
+        assert_eq!(s(&cols[0], "field"), "no", "参数锁定原始引用");
+        assert!(s(&cols[0], "custom").is_empty(), "无自己填写");
+        let width_sum: f64 = cols.iter().map(|c| fnum(c, "width")).sum();
+        assert!(width_sum <= 100.01, "列宽不超内容区 sum={width_sum}");
+        // 通知单 xlsx：针式横向宽高不转置、一页宽高、栏目同步、22/10 号
+        let xlsx = build_notice_xlsx(&raw, &notice);
+        assert_eq!(&xlsx[0..2], b"PK");
+        let sheet = zip_entry(&xlsx, "xl/worksheets/sheet1.xml");
+        assert!(sheet.contains("paperWidth=\"140mm\" paperHeight=\"241mm\""), "{sheet}");
+        assert!(sheet.contains("orientation=\"landscape\""));
+        assert!(sheet.contains("fitToWidth=\"1\" fitToHeight=\"1\""));
+        assert!(sheet.contains("产品名（改）") && sheet.contains("客户（改）"));
+        assert!(sheet.contains("文件确认部门") && sheet.contains("SZQD-F-069"));
+        let styles = zip_entry(&xlsx, "xl/styles.xml");
+        assert!(styles.contains("<sz val=\"22\"/>"));
+        assert!(!styles.contains("<sz val=\"18\"/>") && !styles.contains("<sz val=\"8\"/>"),
+                "通知单除抬头22外全10号: {styles}");
+        // BOM 模板改针式190×140 后导出
+        let mut bwork = template_of(&raw, "bom");
+        bwork.as_object_mut().unwrap()
+            .insert("page_size".into(), Value::String("针式190×140".into()));
+        save_template(&mut raw, &bwork).unwrap();
+        let bxlsx = build_bom_xlsx(&raw, &bom);
+        let bsheet = zip_entry(&bxlsx, "xl/worksheets/sheet1.xml");
+        assert!(bsheet.contains("paperWidth=\"140mm\" paperHeight=\"190mm\""), "{bsheet}");
+        assert!(bsheet.contains("orientation=\"landscape\""));
+        assert!(bsheet.contains("fitToWidth=\"1\" fitToHeight=\"0\""), "只缩宽一页备注不溢页");
+        assert!(bsheet.contains("1/25"), "分数用量");
+        assert!(bsheet.contains("2.1"), "子件序号");
+        assert!(bsheet.contains("QP-032 FM060"), "页脚表单编号");
+        let bstyles = zip_entry(&bxlsx, "xl/styles.xml");
+        for sz in ["18", "8", "10"] {
+            assert!(bstyles.contains(&format!("<sz val=\"{sz}\"/>")), "BOM {sz}号");
+        }
+        // PDF：页面尺寸按模板、字体嵌入（包根目录 harmony.ttf）
+        let npdf = build_notice_pdf(&raw, &notice);
+        assert_eq!(&npdf[0..4], b"%PDF");
+        let npdf_text = String::from_utf8_lossy(&npdf).to_string();
+        assert!(npdf_text.contains("/MediaBox [0 0 683.15 396.85]"), "241x140mm");
+        assert!(npdf_text.contains("/FontFile2"), "鸿蒙字体嵌入");
+        std::fs::write("/tmp/qd_v070_notice.pdf", &npdf).unwrap();
+        let bpdf = build_bom_pdf(&raw, &bom);
+        let bpdf_text = String::from_utf8_lossy(&bpdf).to_string();
+        assert!(bpdf_text.contains("/MediaBox [0 0 538.58 396.85]"), "190x140mm");
+        std::fs::write("/tmp/qd_v070_bom.pdf", &bpdf).unwrap();
+
+        // 2) 期初导入：错批整批拒绝报行号，不落半单
+        let ledger_before = rows_of(&raw, "ledger").len();
+        let bad = "物料编码,仓库,批号,生产日期,到期日,数量\n\
+                   RM-A,原材料仓,LOT-BAD,2026-12-01,2027-12-01,10\n\
+                   NOPE,原材料仓,,2026-12-01,,5\n\
+                   BOX,包材仓,,,,0\n";
+        let err = import_opening_csv(&mut raw, &mut counters, bad).unwrap_err();
+        assert!(err.contains("第3行") && err.contains("第4行"), "{err}");
+        assert_eq!(rows_of(&raw, "ledger").len(), ledger_before, "错批不落台账");
+        assert!(find_in(&raw, "batches", "id", "LOT-BAD").is_none(), "错批不建批次");
+        // 好批：结存 + 冲销还原
+        let good = "物料编码,仓库,批号,生产日期,到期日,数量\n\
+                    RM-A,原材料仓,LOT-OPEN,2026-12-01,2027-12-01,50\n\
+                    BOX,包材仓,,,,1000\n";
+        let (rows_n, se_id) = import_opening_csv(&mut raw, &mut counters, good).unwrap();
+        assert_eq!(rows_n, 2);
+        assert_eq!(bin_qty(&raw, "RM-A", "原材料仓", "LOT-OPEN"), 50.0);
+        assert_eq!(s(find_in(&raw, "batches", "id", "LOT-OPEN").unwrap(),
+                      "expiry_date"), "2027-12-01");
+        reverse_stock_entry(&mut raw, &mut counters, &se_id).unwrap();
+        assert_eq!(bin_qty(&raw, "RM-A", "原材料仓", "LOT-OPEN"), 0.0);
+        assert_eq!(bin_qty(&raw, "BOX", "包材仓", ""), 0.0);
+        // 物料导入查重跳过 + CSV 导出无金额
+        let (added, skipped) = import_items_csv(&mut raw,
+            "物料编码,物料名称,物料组,单位,规格,最低库存,保质期天,启用批次\n\
+             NEW-1,新物料,原材料,个,,10,365,是\nFG,重复成品,成品,片,,0,0,否\n").unwrap();
+        assert_eq!((added, skipped), (1, 1));
+        for kind in ["items.csv", "bin.csv", "ledger.csv", "work-orders.csv"] {
+            let csv = export_csv(&raw, kind);
+            assert!(csv.starts_with('\u{feff}'), "{kind} BOM");
+            for bad_word in ["金额", "单价", "标准价", "valuation"] {
+                assert!(!csv.contains(bad_word), "{kind} 无金额列含 {bad_word}");
+            }
+        }
+        assert!(export_csv(&raw, "bin.csv").contains("预留数量"));
+
+        // 3) 备份无哈希 / 恢复 / 清空 / 预置补齐
+        raw.entry("people".into()).or_default().push(serde_json::json!({
+            "id": "PER-9001", "name": "测试员", "password_hash": "salt:deadbeefhash"}));
+        let backup = backup_json(&raw, &counters, "东莞市荃鼎医疗用品有限公司");
+        assert!(!backup.contains("deadbeefhash") && !backup.contains("password_hash"),
+                "备份不含密码哈希");
+        let (raw2, _c2, company2) = restore_backup(&backup).unwrap();
+        assert_eq!(rows_of(&raw2, "items").len(), rows_of(&raw, "items").len());
+        assert_eq!(company2, "东莞市荃鼎医疗用品有限公司");
+        assert!(restore_backup("{\"foo\":1}").is_err());
+        assert!(restore_backup("not json").is_err());
+        let mut seed: HashMap<String, Vec<Value>> = HashMap::new();
+        seed.insert("items".into(), vec![
+            serde_json::json!({"code":"SEED-1","name":"种子物料","group":"原材料","category":"类","uom":"个"}),
+            serde_json::json!({"code":"FG","name":"不覆盖","group":"成品","uom":"片"}),
+        ]);
+        seed.insert("people".into(), vec![
+            serde_json::json!({"name":"测试员","signature":"data:image/svg+xml;base64,AAA"}),
+            serde_json::json!({"name":"签名员","signature":"data:image/svg+xml;base64,BBB"}),
+        ]);
+        seed.insert("equipment".into(), vec![
+            serde_json::json!({"id":"EQP-0001","code":"QDSC-001","name":"种子设备",
+                               "kind":"生产设备","status":"在用"}),
+        ]);
+        // FG 停用后补齐不复活
+        if let Some(fg) = raw.get_mut("items").unwrap()
+            .iter_mut().find(|v| s(v, "code") == "FG") {
+            fg.as_object_mut().unwrap().insert("disabled".into(), Value::Bool(true));
+        }
+        assert!(merge_seed(&mut raw, &mut counters, &seed));
+        assert!(find_in(&raw, "items", "code", "SEED-1").is_some());
+        let fg = find_in(&raw, "items", "code", "FG").unwrap();
+        assert!(fbool(fg, "disabled") && s(fg, "name") == "成品电极", "已有不覆盖停用不删");
+        assert!(!s(find_in(&raw, "people", "name", "测试员").unwrap(),
+                   "signature").is_empty(), "签名空补签名");
+        assert!(find_in(&raw, "people", "name", "签名员").is_some(), "签名人员缺失新建");
+        assert_eq!(rows_of(&raw, "equipment").len(), 1, "设备空恢复");
+        let (cleared, _cc) = cleared_state(&raw, Some(&seed));
+        assert_eq!(rows_of(&cleared, "warehouses").len(), 6, "清空保留默认仓库");
+        assert_eq!(rows_of(&cleared, "templates").len(), 4);
+        assert_eq!(rows_of(&cleared, "equipment").len(), 1);
+        assert!(rows_of(&cleared, "items").is_empty());
+
+        // 4) 仪表台预警（固定 today）
+        let mut araw: HashMap<String, Vec<Value>> = HashMap::new();
+        araw.insert("items".into(), vec![
+            serde_json::json!({"code":"LOW","name":"低库存料","uom":"个","min_stock":100,"disabled":false}),
+            serde_json::json!({"code":"EXP","name":"临期料","uom":"个","disabled":false}),
+        ]);
+        araw.insert("batches".into(), vec![
+            serde_json::json!({"id":"B-SOON","item_code":"EXP","expiry_date":"2027-01-15"}),
+            serde_json::json!({"id":"B-OLD","item_code":"EXP","expiry_date":"2026-12-01"}),
+            serde_json::json!({"id":"B-FAR","item_code":"EXP","expiry_date":"2027-03-01"}),
+        ]);
+        araw.insert("ledger".into(), vec![
+            serde_json::json!({"item_code":"LOW","warehouse":"原材料仓","batch_no":"","actual_qty":10}),
+            serde_json::json!({"item_code":"EXP","warehouse":"原材料仓","batch_no":"B-SOON","actual_qty":5}),
+            serde_json::json!({"item_code":"EXP","warehouse":"原材料仓","batch_no":"B-OLD","actual_qty":3}),
+            serde_json::json!({"item_code":"EXP","warehouse":"原材料仓","batch_no":"B-FAR","actual_qty":7}),
+        ]);
+        araw.insert("equipment".into(), vec![
+            serde_json::json!({"code":"E1","name":"电子秤","status":"在用","next_calibration":"2027-01-20"}),
+            serde_json::json!({"code":"E2","name":"模切机","status":"在用","next_maint":"2026-12-01"}),
+            serde_json::json!({"code":"E3","name":"报废机","status":"报废","next_maint":"2026-12-01"}),
+        ]);
+        araw.insert("work_orders".into(), vec![
+            serde_json::json!({"id":"WO1","status":"Not Started","items":[]}),
+            serde_json::json!({"id":"WO2","status":"In Process","items":[]}),
+            serde_json::json!({"id":"WO3","status":"Completed","items":[]}),
+        ]);
+        let alerts = dashboard_alerts(&araw, "2026-12-31");
+        assert_eq!(alerts.low.len(), 1);
+        assert_eq!(alerts.expiring.len(), 2, "30天内临期+过期，远期不报");
+        assert!(alerts.expiring.iter().any(|e| e.2 == "B-OLD" && e.6));
+        assert!(alerts.expiring.iter().any(|e| e.2 == "B-SOON" && !e.6));
+        assert_eq!(alerts.equip.len(), 2, "校准临期+保养过期，报废除外");
+        assert_eq!((alerts.wo_not_started, alerts.wo_in_process,
+                    alerts.wo_completed), (1, 1, 1));
+    }
+
+    #[test]
+    fn final_flow_db() {
+        // QD_ERP_DB 指向种子库副本：模板改页面 + 期初导入落库后重读，
+        // 之后 Go 版打开同一测试库应能读到模板/单据/台账（见交付说明）。
+        let data = load_data();
+        assert!(data.error.is_empty(), "{}", data.error);
+        let mut raw = data.raw.clone();
+        let mut counters = data.counters.clone();
+        let mut work = template_of(&raw, "notice");
+        work.as_object_mut().unwrap().insert(
+            "page_size".into(), Value::String("针式241二等分(241×140)".into()));
+        save_template(&mut raw, &work).unwrap();
+        raw.entry("items".into()).or_default().push(serde_json::json!({
+            "code": "TEST-GPUI-V070", "name": "GPUI v0.7测试物料", "group": "原材料",
+            "uom": "个", "has_batch": true, "shelf_life_days": 365,
+            "disabled": false, "valuation_method": "Moving Average",
+            "standard_rate": 0, "created_at": now_str(), "modified_at": now_str()
+        }));
+        let (rows_n, se_id) = import_opening_csv(&mut raw, &mut counters,
+            "物料编码,仓库,批号,生产日期,到期日,数量\n\
+             TEST-GPUI-V070,原材料仓,TEST-GPUI-V070-LOT,2026-12-31,2027-12-31,42\n")
+            .unwrap();
+        assert_eq!(rows_n, 1);
+        save_data(&data, &raw, &counters).expect("save");
+        let data2 = load_data();
+        assert_eq!(s(&template_of(&data2.raw, "notice"), "page_size"),
+                   "针式241二等分(241×140)");
+        assert!(find_in(&data2.raw, "stock_entries", "id", &se_id).is_some());
+        assert_eq!(bin_qty(&data2.raw, "TEST-GPUI-V070", "原材料仓",
+                           "TEST-GPUI-V070-LOT"), 42.0);
+        let backup = backup_json(&data2.raw, &data2.counters, &data2.company);
+        assert!(!backup.contains("password_hash"));
     }
 
 }
