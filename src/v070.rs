@@ -715,7 +715,30 @@ pub(crate) fn build_list_xlsx(title: &str, heads: &[String], widths: &[f64],
         let ht = xlsx_row_ht(&cells, 10.0, 1.5, 6.0, 4.0, 15.0);
         sheet.push_str(&format!("<row r=\"{}\" ht=\"{ht:.1}\" customHeight=\"1\">", r + 2));
         for (i, v) in row.iter().enumerate() {
-            sheet.push_str(&xlsx_cell(&format!("{}{}", col_letter(i), r + 2), 0, v));
+            let head = heads.get(i).map(|h| h.as_str()).unwrap_or("");
+            let ref_ = format!("{}{}", col_letter(i), r + 2);
+            let is_date_head = ["日期", "到期", "时间", "交期"].iter().any(|k| head.contains(k));
+            let is_num_head = ["数量", "结存", "预留", "预计可用", "版本", "行数", "最低库存", "保质期", "周期", "计划", "已完工"]
+                .iter().any(|k| head.contains(k)) || head == "数量";
+            if is_date_head && v.len() >= 10 && valid_date(&v[..10]) {
+                let mut serial = date_serial(&v[..10]);
+                let style = if v.len() >= 19 && v.as_bytes().get(13) == Some(&b':') {
+                    let (h, m, sec) = (v[11..13].parse::<f64>().unwrap_or(0.0),
+                                       v[14..16].parse::<f64>().unwrap_or(0.0),
+                                       v[17..19].parse::<f64>().unwrap_or(0.0));
+                    serial += (h * 3600.0 + m * 60.0 + sec) / 86400.0;
+                    4
+                } else { 3 };
+                sheet.push_str(&format!("<c r=\"{ref_}\" s=\"{style}\"><v>{serial}</v></c>"));
+            } else if is_num_head {
+                match parse_qty(v) {
+                    Some(n) if n.is_finite() => sheet.push_str(
+                        &format!("<c r=\"{ref_}\" s=\"2\"><v>{n}</v></c>")),
+                    _ => sheet.push_str(&xlsx_cell(&ref_, 0, v)),
+                }
+            } else {
+                sheet.push_str(&xlsx_cell(&ref_, 0, v));
+            }
         }
         sheet.push_str("</row>");
     }
@@ -725,7 +748,7 @@ pub(crate) fn build_list_xlsx(title: &str, heads: &[String], widths: &[f64],
             col_letter(heads.len() - 1), rows.len() + 1));
     }
     sheet.push_str("<pageMargins left=\"0.3\" right=\"0.3\" top=\"0.4\" bottom=\"0.4\" header=\"0.1\" footer=\"0.1\"/><pageSetup paperSize=\"9\" orientation=\"landscape\" fitToWidth=\"1\" fitToHeight=\"0\"/></worksheet>");
-    let styles = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><fonts count=\"2\"><font><sz val=\"10\"/><name val=\"微软雅黑\"/><family val=\"2\"/><charset val=\"134\"/></font><font><b/><sz val=\"10\"/><name val=\"微软雅黑\"/><family val=\"2\"/><charset val=\"134\"/></font></fonts><fills count=\"3\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill><fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFF2F4F7\"/></patternFill></fill></fills><borders count=\"2\"><border/><border><left style=\"thin\"/><right style=\"thin\"/><top style=\"thin\"/><bottom style=\"thin\"/></border></borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><cellXfs count=\"2\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment vertical=\"center\" wrapText=\"1\"/></xf><xf numFmtId=\"0\" fontId=\"1\" fillId=\"2\" borderId=\"1\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\"><alignment horizontal=\"center\" vertical=\"center\"/></xf></cellXfs></styleSheet>";
+    let styles = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><fonts count=\"2\"><font><sz val=\"10\"/><name val=\"微软雅黑\"/><family val=\"2\"/><charset val=\"134\"/></font><font><b/><sz val=\"10\"/><name val=\"微软雅黑\"/><family val=\"2\"/><charset val=\"134\"/></font></fonts><fills count=\"3\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill><fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFF2F4F7\"/></patternFill></fill></fills><borders count=\"2\"><border/><border><left style=\"thin\"/><right style=\"thin\"/><top style=\"thin\"/><bottom style=\"thin\"/></border></borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><numFmts count=\"2\"><numFmt numFmtId=\"164\" formatCode=\"yyyy-mm-dd\"/><numFmt numFmtId=\"165\" formatCode=\"yyyy-mm-dd hh:mm:ss\"/></numFmts><cellXfs count=\"5\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment vertical=\"center\" wrapText=\"1\"/></xf><xf numFmtId=\"0\" fontId=\"1\" fillId=\"2\" borderId=\"1\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\"><alignment horizontal=\"center\" vertical=\"center\"/></xf><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"right\" vertical=\"center\"/></xf><xf numFmtId=\"164\" fontId=\"0\" fillId=\"0\" borderId=\"1\" applyNumberFormat=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment vertical=\"center\"/></xf><xf numFmtId=\"165\" fontId=\"0\" fillId=\"0\" borderId=\"1\" applyNumberFormat=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment vertical=\"center\"/></xf></cellXfs></styleSheet>";
     let workbook = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"{}\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>",
         xml_esc(title));
@@ -1434,7 +1457,7 @@ pub(crate) fn write_csv(rows: &[Vec<String>]) -> String {
 fn csv_get(row: &[String], idx: usize) -> String {
     row.get(idx).map(|v| v.trim().to_string()).unwrap_or_default()
 }
-fn valid_date(d: &str) -> bool {
+pub(crate) fn valid_date(d: &str) -> bool {
     if d.len() != 10 || d.as_bytes()[4] != b'-' || d.as_bytes()[7] != b'-' {
         return false;
     }
@@ -1463,7 +1486,12 @@ pub(crate) fn import_opening_csv(raw: &mut HashMap<String, Vec<Value>>,
     for (i, row) in rows.iter().enumerate() {
         let line_no = i + 1;
         let code = csv_get(row, 0);
-        if code.is_empty() { continue; }
+        if code.is_empty() {
+            if row.iter().any(|c| !c.trim().is_empty()) {
+                errs.push(format!("第{line_no}行 物料编码为空"));
+            }
+            continue;
+        }
         if i == 0 && (code == "物料编码" || code.eq_ignore_ascii_case("code")
                       || code.eq_ignore_ascii_case("item_code")) {
             continue;
@@ -1503,9 +1531,13 @@ pub(crate) fn import_opening_csv(raw: &mut HashMap<String, Vec<Value>>,
             }
         }
         let qty_text = csv_get(row, 5);
-        let qty: f64 = qty_text.replace(',', "").parse().unwrap_or(0.0);
+        let qty = parse_qty(&qty_text.replace(',', "")).unwrap_or(0.0);
         if !qty.is_finite() || qty <= 0.0 {
-            errs.push(format!("第{line_no}行 数量 {qty_text:?} 不对，必须大于 0"));
+            errs.push(format!("第{line_no}行 数量 {qty_text:?} 不对，必须大于 0（可填分数如 1/25，负数/空名整批拒绝）"));
+            continue;
+        }
+        if wh.is_empty() {
+            errs.push(format!("第{line_no}行 仓库为空"));
             continue;
         }
         if !batch_no.is_empty() {
@@ -1552,19 +1584,25 @@ pub(crate) fn import_items_csv(raw: &mut HashMap<String, Vec<Value>>, text: &str
                       || code.eq_ignore_ascii_case("item_code")) {
             continue;
         }
-        if code.is_empty() || find_in(&r, "items", "code", &code).is_some() {
-            skipped += 1;
-            continue;
-        }
         let get = |idx: usize| csv_get(row, idx);
         let or = |v: String, d: &str| if v.is_empty() { d.to_string() } else { v };
+        if code.is_empty() {
+            if row.iter().any(|c| !c.trim().is_empty()) {
+                return Err(format!("第{}行 物料编码为空，整批未导入", i + 1));
+            }
+            continue;
+        }
         if get(1).is_empty() {
             return Err(format!("第{}行 物料 {code} 名称为空，整批未导入", i + 1));
         }
+        if find_in(&r, "items", "code", &code).is_some() {
+            skipped += 1;
+            continue;
+        }
         // 最低库存/保质期：空=0，填了必须是有限非负数，NaN/inf 整批拒绝
         let min_stock: f64 = if get(5 + off).is_empty() { 0.0 } else {
-            match get(5 + off).parse::<f64>() {
-                Ok(n) if n.is_finite() && n >= 0.0 => n,
+            match parse_qty(&get(5 + off)) {
+                Some(n) if n.is_finite() && n >= 0.0 => n,
                 _ => return Err(format!(
                     "第{}行 物料 {code} 最低库存 {:?} 不对，必须是不小于 0 的数字，整批未导入",
                     i + 1, get(5 + off))),
@@ -1583,19 +1621,20 @@ pub(crate) fn import_items_csv(raw: &mut HashMap<String, Vec<Value>>, text: &str
         let mut obj = serde_json::Map::new();
         obj.insert("code".into(), Value::String(code));
         obj.insert("name".into(), Value::String(get(1)));
-        obj.insert("group".into(), Value::String(or(get(2), "原材料")));
+        let group = or(get(2), "原材料");
+        obj.insert("group".into(), Value::String(group.clone()));
+        // 扩展列（旧 CSV 无此列时兼容）：8物料类别 9描述 10停用；类别空默认=组
+        obj.insert("category".into(), Value::String(or(get(8 + off), &group)));
+        set_opt(&mut obj, "description", &get(9 + off));
         obj.insert("uom".into(), Value::String(or(get(3), "个")));
         set_opt(&mut obj, "spec", &get(4));
         obj.insert("has_batch".into(), Value::Bool(has_batch));
-        if shelf != 0 {
-            obj.insert("shelf_life_days".into(), serde_json::json!(shelf));
-        }
+        obj.insert("shelf_life_days".into(), serde_json::json!(shelf));
         obj.insert("valuation_method".into(), Value::String("Moving Average".into()));
         obj.insert("standard_rate".into(), serde_json::json!(0));
-        if min_stock != 0.0 {
-            obj.insert("min_stock".into(), serde_json::json!(min_stock));
-        }
-        obj.insert("disabled".into(), Value::Bool(false));
+        obj.insert("min_stock".into(), serde_json::json!(min_stock));
+        obj.insert("disabled".into(), Value::Bool(
+            get(10 + off) == "是" || get(10 + off).eq_ignore_ascii_case("true") || get(10 + off) == "1"));
         obj.insert("created_at".into(), Value::String(now_str()));
         obj.insert("modified_at".into(), Value::String(now_str()));
         r.entry("items".into()).or_default().push(Value::Object(obj));
@@ -1659,14 +1698,16 @@ pub(crate) fn export_csv(raw: &HashMap<String, Vec<Value>>, kind: &str) -> Strin
     let rows: Vec<Vec<String>> = match kind {
         "items.csv" => {
             let mut out = vec![vec!["物料编码", "物料名称", "物料组", "单位", "规格",
-                                     "最低库存", "保质期天", "启用批次"]
+                                     "最低库存", "保质期天", "启用批次", "物料类别", "描述", "停用"]
                 .iter().map(|x| x.to_string()).collect()];
             for it in rows_of(raw, "items") {
                 out.push(vec![s(it, "code"), s(it, "name"), s(it, "group"),
                     s(it, "uom"), s(it, "spec"), fmt_qty(fnum(it, "min_stock")),
                     format!("{}", it.get("shelf_life_days")
                         .and_then(|x| x.as_i64()).unwrap_or(0)),
-                    if fbool(it, "has_batch") { "是".into() } else { "否".into() }]);
+                    if fbool(it, "has_batch") { "是".into() } else { "否".into() },
+                    s(it, "category"), s(it, "description"),
+                    if fbool(it, "disabled") { "是".into() } else { "否".into() }]);
             }
             out
         }
@@ -1925,8 +1966,10 @@ pub(crate) fn dashboard_alerts(raw: &HashMap<String, Vec<Value>>, today: &str) -
     let in30 = add_days(today, 30);
     let bins = bins_with_reserved(raw);
     let mut total: HashMap<String, f64> = HashMap::new();
-    for (code, _, _, actual, _, _, _) in &bins {
-        *total.entry(code.clone()).or_default() += actual;
+    for (code, _, _, actual, reserved, projected, _) in &bins {
+        // 低库存扣预留：按预计可用判断；预留行 actual=0 时 projected 为负，同样计入
+        let _ = (actual, reserved);
+        *total.entry(code.clone()).or_default() += projected;
     }
     let mut a = Alerts::default();
     for it in rows_of(raw, "items") {
@@ -2034,6 +2077,10 @@ fn set_export_dir_at(settings_file: &std::path::Path, path: &std::path::Path)
         .map_err(|e| format!("序列化设置失败：{e}"))?;
     std::fs::write(settings_file, text)
         .map_err(|e| format!("写入 {} 失败：{e}", settings_file.display()))
+}
+pub(crate) fn export_file_path(name: &str) -> PathBuf {
+    let safe: String = name.chars().map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c }).collect();
+    export_dir().join(safe)
 }
 pub(crate) fn write_export_file(name: &str, data: &[u8]) -> Result<PathBuf, String> {
     let safe: String = name.chars().map(|c| {
@@ -4460,6 +4507,15 @@ impl Erp {
             false
         }
     }
+    pub(crate) fn write_export_guarded(&mut self, name: &str, data: &[u8]) -> Result<PathBuf, String> {
+        let path = export_file_path(name);
+        if path.exists() && self.pending_export != name {
+            self.pending_export = name.to_string();
+            return Err(format!("导出文件 {} 已存在，未覆盖；确认覆盖请再点一次同一导出按钮", path.display()));
+        }
+        self.pending_export.clear();
+        write_export_file(name, data)
+    }
     fn persist_company(&mut self, raw: HashMap<String, Vec<Value>>,
                        counters: serde_json::Map<String, Value>, company: &str)
         -> Result<(), String> {
@@ -4494,7 +4550,7 @@ impl Erp {
         } else {
             (format!("Notice_{id}.xlsx"), build_notice_xlsx(&self.data.raw, &n))
         };
-        match write_export_file(&name, &data) {
+        match self.write_export_guarded(&name, &data) {
             Ok(path) => {
                 self.notice = format!("已导出到 {}（{} KB）{}",
                     path.display(), data.len() / 1024,
@@ -4519,7 +4575,7 @@ impl Erp {
         } else {
             (format!("{base}.xlsx"), build_bom_xlsx(&self.data.raw, &bom))
         };
-        match write_export_file(&name, &data) {
+        match self.write_export_guarded(&name, &data) {
             Ok(path) => {
                 self.notice = format!("已导出到 {}（{} KB）{}",
                     path.display(), data.len() / 1024,
@@ -4548,7 +4604,7 @@ impl Erp {
             (format!("WorkOrder_{id}.xlsx"),
              build_generic_xlsx_obj(&self.data.raw, &tpl, &w, &rows))
         };
-        match write_export_file(&name, &data) {
+        match self.write_export_guarded(&name, &data) {
             Ok(path) => {
                 self.notice = format!("已导出到 {}（{} KB）{}",
                     path.display(), data.len() / 1024,
@@ -4577,7 +4633,7 @@ impl Erp {
             (format!("StockEntry_{id}.xlsx"),
              build_generic_xlsx_obj(&self.data.raw, &tpl, &e, &rows))
         };
-        match write_export_file(&name, &data) {
+        match self.write_export_guarded(&name, &data) {
             Ok(path) => {
                 self.notice = format!("已导出到 {}（{} KB）{}",
                     path.display(), data.len() / 1024,
@@ -4901,24 +4957,43 @@ impl Erp {
         }
         root.into_any_element()
     }
-    pub(crate) fn export_module_xlsx(&mut self) {
+    pub(crate) fn export_module_xlsx(&mut self) { self.export_module_xlsx_mode(false); }
+    pub(crate) fn export_selected_xlsx(&mut self) { self.export_module_xlsx_mode(true); }
+    fn export_module_xlsx_mode(&mut self, selected_only: bool) {
         if !self.perm_ok("export", "导出") { return; }
         let Some(module) = self.current_module().cloned() else { return };
         let heads: Vec<String> = module.cols.iter().map(|(n, _)| n.to_string()).collect();
         let widths: Vec<f64> = module.cols.iter().map(|(_, w)| (*w as f64 / 7.0).max(10.0)).collect();
-        let rows: Vec<Vec<String>> = self.filtered.iter()
-            .filter_map(|i| module.rows.get(*i)).map(|r| r.cells.clone()).collect();
+        let sel_prefix = format!("{}|{}|{}|", self.nav, self.basic_tab, self.equip_tab);
+        let (rows, scope): (Vec<Vec<String>>, &str) = if selected_only {
+            let keys: Vec<String> = self.selected_keys.iter()
+                .filter(|k| k.starts_with(&sel_prefix))
+                .map(|k| k[sel_prefix.len()..].to_string()).collect();
+            if keys.is_empty() { self.notice = "尚未勾选记录，请先勾选要导出的行".into(); return; }
+            (module.rows.iter().filter(|r| keys.contains(&r.key)).map(|r| r.cells.clone()).collect(), "选中")
+        } else if self.nav == 9 {
+            // 台账 Excel 全量（页面只显示最近500条，导出不受页面限制；搜索筛选不影响全量口径并在按钮明示）
+            let rows = rows_of(&self.data.raw, "ledger").iter().rev().map(|v| {
+                let name = find_in(&self.data.raw, "items", "code", &s(v, "item_code"))
+                    .map(|x| s(x, "name")).unwrap_or_default();
+                vec![s(v, "posting_time"), s(v, "item_code"), name, s(v, "warehouse"),
+                     s(v, "batch_no"), qty(v, "actual_qty"), qty(v, "qty_after_transaction"), s(v, "voucher_no")]
+            }).collect();
+            (rows, "全部")
+        } else {
+            (self.filtered.iter().filter_map(|i| module.rows.get(*i)).map(|r| r.cells.clone()).collect(), "筛选")
+        };
         let bytes = build_list_xlsx(module.title, &heads, &widths, &rows);
-        let name = format!("{}.xlsx", module.title.replace(['/', ' '], "_"));
-        match write_export_file(&name, &bytes) {
-            Ok(path) => self.notice = format!("已导出 Excel 到 {}（{} 行）", path.display(), rows.len()),
+        let name = format!("{}_{}.xlsx", module.title.replace(['/', ' '], "_"), scope);
+        match self.write_export_guarded(&name, &bytes) {
+            Ok(path) => self.notice = format!("已导出{} Excel 到 {}（{} 行）", scope, path.display(), rows.len()),
             Err(e) => self.notice = e,
         }
     }
     pub(crate) fn export_csv_file(&mut self, kind: &str) {
         if !self.perm_ok("export", "导出") { return; }
         let data = export_csv(&self.data.raw, kind);
-        match write_export_file(kind, data.as_bytes()) {
+        match self.write_export_guarded(kind, data.as_bytes()) {
             Ok(path) => self.notice = format!("已导出到 {}", path.display()),
             Err(e) => self.notice = e,
         }
@@ -4951,10 +5026,10 @@ impl Erp {
         if !self.perm_ok("model", "模型与设置") { return; }
         let text = backup_json(&self.data.raw, &self.data.counters, &self.data.company);
         let stamp = now_str().replace(['-', ' ', ':'], "");
-        let name = format!("qd_erp_backup_{stamp}.json");
-        match write_export_file(&name, text.as_bytes()) {
+        let name = format!("qd_erp_backup_v{}_{stamp}.json", env!("CARGO_PKG_VERSION"));
+        match self.write_export_guarded(&name, text.as_bytes()) {
             Ok(path) => self.notice = format!(
-                "备份已保存到 {}（不含登录密码哈希，恢复后需重设密码）", path.display()),
+                "备份 v{} 已保存到 {}（不含登录密码哈希，恢复后强制设管理员密码、原会话失效）", env!("CARGO_PKG_VERSION"), path.display()),
             Err(e) => self.notice = e,
         }
     }
@@ -4963,8 +5038,12 @@ impl Erp {
         let Some(text) = self.read_path_file() else { return };
         match restore_backup(&text) {
             Ok((raw, counters, company)) => {
+                if let Err(e) = snapshot_before_destructive("restore") {
+                    self.notice = e; self.settings_confirm.clear(); return;
+                }
                 match self.persist_company(raw, counters, &company) {
-                    Ok(_) => self.notice = "备份已恢复（登录密码需在人员编辑里重设）".into(),
+                    Ok(_) => self.invalidate_session_for_admin_setup(
+                        "备份已恢复（操作前快照已留 backup/pre_restore_*.db）；原会话已失效，请设置管理员密码后进入"),
                     Err(e) if e != "EXTERNAL_CHANGED" =>
                         self.notice = format!("恢复保存失败：{e}"),
                     _ => {}
@@ -4987,12 +5066,15 @@ impl Erp {
         let seed_raw = seed.as_ref().map(|(r, _, _)| r);
         let (raw, counters) = cleared_state(&self.data.raw, seed_raw);
         let company = self.data.company.clone();
+        if let Err(e) = snapshot_before_destructive("clear") {
+            self.notice = e; self.settings_confirm.clear(); return;
+        }
         match self.persist_company(raw, counters, &company) {
-            Ok(_) => self.notice = if seed_raw.is_some() {
-                "已清空全部数据（保留默认仓库、默认模板与种子设备）".into()
+            Ok(_) => self.invalidate_session_for_admin_setup(if seed_raw.is_some() {
+                "已清空（操作前快照已留 backup/pre_clear_*.db；保留默认仓库/模板/种子设备，预置物料与签名人员下次启动自动补回）；请设置管理员密码后进入"
             } else {
-                "已清空（保留默认仓库与模板；未找到种子库，现有设备已保留）".into()
-            },
+                "已清空（操作前快照已留；保留默认仓库/模板与现有设备，预置物料与签名人员下次启动自动补回）；请设置管理员密码后进入"
+            }),
             Err(e) if e != "EXTERNAL_CHANGED" =>
                 self.notice = format!("清空保存失败：{e}"),
             _ => {}
@@ -5008,8 +5090,12 @@ impl Erp {
                 let company = if company.is_empty() {
                     "东莞市荃鼎医疗用品有限公司".to_string()
                 } else { company };
+                if let Err(e) = snapshot_before_destructive("demo") {
+                    self.notice = e; self.settings_confirm.clear(); return;
+                }
                 match self.persist_company(raw, counters, &company) {
-                    Ok(_) => self.notice = "演示数据（种子库）已恢复，当前数据已被覆盖".into(),
+                    Ok(_) => self.invalidate_session_for_admin_setup(
+                        "演示数据（种子库）已恢复（操作前快照已留 backup/pre_demo_*.db）；原会话已失效，请设置管理员密码后进入"),
                     Err(e) if e != "EXTERNAL_CHANGED" =>
                         self.notice = format!("恢复演示保存失败：{e}"),
                     _ => {}
@@ -5022,7 +5108,7 @@ impl Erp {
         self.settings_confirm.clear();
     }
     fn do_import_items(&mut self) {
-        if !self.perm_ok("items", "物料") { return; }
+        if !self.perm_ok("model", "模型与设置（导入）") { return; }
         let Some(text) = self.read_path_file() else { return };
         let mut raw = self.data.raw.clone();
         match import_items_csv(&mut raw, &text) {
@@ -5040,7 +5126,7 @@ impl Erp {
         }
     }
     fn do_import_opening(&mut self) {
-        if !self.perm_ok("stockentries", "库存单据") { return; }
+        if !self.perm_ok("model", "模型与设置（导入）") { return; }
         let Some(text) = self.read_path_file() else { return };
         let mut raw = self.data.raw.clone();
         let mut counters = self.data.counters.clone();
@@ -5099,8 +5185,12 @@ impl Erp {
         for (code, name, q, min, uom) in alerts.low.iter().take(30) {
             todo = todo.child(div().flex().items_center().gap_2().text_sm()
                 .child(pill("低库存", true))
-                .child(div().child(format!("{code} {name} 结存 {} {uom}，最低 {}",
+                .child(div().child(format!("{code} {name} 预计可用 {} {uom}（已扣预留），最低 {}",
                                            fmt_qty(*q), fmt_qty(*min)))));
+        }
+        if alerts.low.len() > 30 {
+            todo = todo.child(div().text_sm().text_color(rgb(0x92400e)).child(format!(
+                "低库存另有 {} 条未显示（共 {} 条），请到库存结存查看预计可用", alerts.low.len() - 30, alerts.low.len())));
         }
         for (code, name, batch, wh, q, expiry, expired) in alerts.expiring.iter().take(30) {
             todo = todo.child(div().flex().items_center().gap_2().text_sm()
@@ -5109,10 +5199,18 @@ impl Erp {
                     "{code} {name} 批次 {batch}（{wh}）{}，到期 {expiry}",
                     fmt_qty(*q)))));
         }
+        if alerts.expiring.len() > 30 {
+            todo = todo.child(div().text_sm().text_color(rgb(0x92400e)).child(format!(
+                "临期/过期批次另有 {} 条未显示（共 {} 条）", alerts.expiring.len() - 30, alerts.expiring.len())));
+        }
         for (code, name, kind, date, expired) in alerts.equip.iter().take(30) {
             todo = todo.child(div().flex().items_center().gap_2().text_sm()
                 .child(pill(if *expired { "已过期" } else { "临期" }, *expired))
                 .child(div().child(format!("设备 {code} {name} {kind}到期 {date}"))));
+        }
+        if alerts.equip.len() > 30 {
+            todo = todo.child(div().text_sm().text_color(rgb(0x92400e)).child(format!(
+                "设备到期另有 {} 项未显示（共 {} 项），请到设备管理查看", alerts.equip.len() - 30, alerts.equip.len())));
         }
         let mut wh_panel = div().flex().flex_col().gap_2().rounded_lg()
             .bg(rgb(0xffffff)).border_1().border_color(rgb(0xe2e8f2)).p_4()
@@ -5144,7 +5242,26 @@ impl Erp {
         }
         div().id("dashboard-scroll").size_full().overflow_y_scroll()
             .flex().flex_col().gap_4()
-            .child(div().text_xl().font_weight(gpui::FontWeight::BOLD).child("仪表台"))
+            .child(div().flex().items_center().gap_3()
+                .child(div().text_xl().font_weight(gpui::FontWeight::BOLD).child("仪表台"))
+                .when(self.has_perm("stockentries"), |d| d.child(
+                    self.bom_btn("dash-new-se".into(), "＋库存单据".into(), 0x2563eb, 0xffffff)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.nav = NAV_SE; this.open_se_form("Material Receipt");
+                            window.focus(&this.focus, cx); cx.notify();
+                        }))))
+                .when(self.has_perm("workorders"), |d| d.child(
+                    self.bom_btn("dash-new-notice".into(), "＋新建生产通知单".into(), 0x0f766e, 0xffffff)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.nav = 5; this.open_notice_new();
+                            window.focus(&this.focus, cx); cx.notify();
+                        }))))
+                .when(self.has_perm("items"), |d| d.child(
+                    self.bom_btn("dash-new-item".into(), "＋新建物料".into(), 0xe8eef7, 0x17233a)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.nav = 1; this.refilter(); this.open_form(None);
+                            window.focus(&this.focus, cx); cx.notify();
+                        })))))
             .when(!self.notice.is_empty(), |d| d.child(
                 div().text_sm().text_color(rgb(0x166534)).child(self.notice.clone())))
             .child(div().flex().flex_wrap().gap_3()
@@ -5193,12 +5310,17 @@ impl Erp {
                         .child(pill(if *expired { "已过期" } else { "30天内到期" }, *expired))
                         .child(div().child(format!("{code} {name} · {kind}到期 {date}"))));
                 }
+                if alerts.equip.len() > 30 {
+                    eq = eq.child(div().text_sm().text_color(rgb(0x92400e)).child(format!(
+                        "另有 {} 项设备到期未显示（共 {} 项）", alerts.equip.len() - 30, alerts.equip.len())));
+                }
                 if !missing.is_empty() {
                     eq = eq.child(div().text_sm().text_color(rgb(0x92400e)).child(format!(
-                        "另有 {} 台设备无上次校准/保养日期，预警无法启动，请到设备管理补填：{}",
+                        "另有 {} 台设备无上次校准/保养日期，预警无法启动，请到设备管理补填：{}{}",
                         missing.len(),
                         missing.iter().take(10).map(|(c, n)| format!("{c} {n}"))
-                            .collect::<Vec<_>>().join("、"))));
+                            .collect::<Vec<_>>().join("、"),
+                        if missing.len() > 10 { format!("……另有 {} 台未列出", missing.len() - 10) } else { String::new() })));
                 }
                 eq
             })
@@ -5206,7 +5328,7 @@ impl Erp {
             .child(todo)
             .child(recent)
             .child(div().text_sm().text_color(rgb(0x5b6b7f)).child(format!(
-                "与 Go 版共用数据库 {}。GPUI v0.10.0 全模块可写：主数据/批次/库存单据/BOM/通知单/工单/表单模板，Excel 与 PDF 导出打印、CSV 导入导出、备份恢复、仪表台预警（临期 90 天、设备到期 30 天）。",
+                "与 Go 版共用数据库 {}。GPUI v0.11.0 全模块可写：主数据/批次/库存单据/BOM/通知单/工单/表单模板，Excel 与 PDF 导出打印、CSV 导入导出、备份恢复、仪表台预警（临期 90 天、设备到期 30 天）。",
                 self.data.db_path)))
     }
 }
@@ -5215,8 +5337,11 @@ impl Erp {
     fn tpl_load(&mut self, work: Value) {
         let (ml, mr, mt, mb) = tpl_margins(&work);
         let num = |k: &str, d: f64| {
-            let v = fnum(&work, k);
-            fmt_qty(if v == 0.0 { d } else { v })
+            // 显式 0 显示 0（可清零），键缺失才显示默认值
+            match work.get(k).and_then(|x| x.as_f64()) {
+                Some(v) if v.is_finite() => fmt_qty(v),
+                _ => fmt_qty(d),
+            }
         };
         let mut texts = vec![String::new(); 400];
         texts[0] = s(&work, "title");
@@ -5258,7 +5383,11 @@ impl Erp {
             o.insert(k.into(), Value::String(v.to_string()));
         };
         let set_num = |o: &mut serde_json::Map<String, Value>, k: &str, v: &str| {
-            // NaN/inf 不写入（json! 会变成 null 污染模板）
+            // 清空=清零删除键（保存时按默认/钳制落库），不保留旧值；填 0 显式保存 0
+            if v.trim().is_empty() {
+                o.remove(k);
+                return;
+            }
             if let Ok(n) = v.trim().parse::<f64>() {
                 if n.is_finite() {
                     o.insert(k.into(), serde_json::json!(n));
@@ -5318,7 +5447,7 @@ impl Erp {
             _ => {}
         }
     }
-    fn tpl_save_action(&mut self) {
+    pub(crate) fn tpl_save_action(&mut self) {
         if !self.perm_ok("templates", "表单模板") { return; }
         let Some(work) = self.tpl_work.clone() else { return };
         let mut raw = self.data.raw.clone();
@@ -5382,7 +5511,7 @@ impl Erp {
             (_, true) => (format!("TemplateSample_{kind}.pdf"),
                           build_generic_pdf(raw, &work)),
         };
-        match write_export_file(&name, &data) {
+        match self.write_export_guarded(&name, &data) {
             Ok(path) => {
                 self.notice = format!(
                     "样张已导出到 {}（{} KB，未保存的参数也已生效）{}",
@@ -5813,7 +5942,7 @@ impl Erp {
                 "数据库：{}（与 Go 版共用，保存前自动备份到 backup/，检测到 Go 版改动先刷新不覆盖）",
                 self.data.db_path)))
             .child(div().text_color(rgb(0x5b6b7f)).child(
-                "GPUI 版 v0.10.0：工单独立入口、工单/库存单据选中单据纸面与导出、签名图片进 Excel/PDF、模板死参数锁定、长文本增高与分页修复；全模块可写，表单模板编辑、通知单/BOM Excel 导出与 PDF 打印（export/ 目录，PDF 调用系统阅读器打开打印）、CSV 导入导出、备份恢复、仪表台预警、预置补齐。"));
+                "GPUI 版 v0.11.0：工单独立入口、工单/库存单据选中单据纸面与导出、签名图片进 Excel/PDF、模板死参数锁定、长文本增高与分页修复；全模块可写，表单模板编辑、通知单/BOM Excel 导出与 PDF 打印（export/ 目录，PDF 调用系统阅读器打开打印）、CSV 导入导出、备份恢复、仪表台预警、预置补齐。"));
         if !self.notice.is_empty() {
             root = root.child(div().text_sm().text_color(rgb(0x166534))
                 .child(self.notice.clone()));
@@ -5839,7 +5968,7 @@ impl Erp {
         // 文件路径 + 浏览
         root = root.child(panel("导入 / 恢复文件")
             .child(div().text_sm().text_color(rgb(0x5b6b7f)).child(
-                "填写完整路径或点「浏览」选择文件。物料 CSV 列：物料编码,物料名称,物料组,单位,规格,最低库存,保质期天,启用批次(是/否)，编码已存在自动跳过。期初库存 CSV 列：物料编码,仓库,批号,生产日期,到期日,数量（批号/日期可空），整批校验、任一行错整批不导入并报行号，成功生成入库单据可整单冲销。"))
+                "填写完整路径或点「浏览」选择文件。物料 CSV 列：物料编码,物料名称,物料组,单位,规格,最低库存,保质期天,启用批次(是/否)[,物料类别,描述,停用]，编码已存在自动跳过，空编码/空名称/负数整批拒绝。期初库存 CSV 列：物料编码,仓库,批号,生产日期,到期日,数量（数量可分数如 1/25，批号/日期可空），整批校验、任一行错整批不导入并报行号，成功生成入库单据可整单冲销。导入权限同 Go 版为「模型与设置」。"))
             .child(div().flex().items_end().gap_2().flex_wrap()
                 .child(div().flex().flex_col().gap_1()
                     .child(div().text_sm().text_color(rgb(0x5b6b7f))
@@ -5873,25 +6002,25 @@ impl Erp {
                     })))));
         root = root.child(panel("导出（保存到 exe 同目录 export/，无金额列）")
             .child(div().flex().gap_2().flex_wrap()
-                .child(self.bom_btn("exp-items".into(), "物料模板/导出 CSV".into(),
+                .child(self.bom_btn("exp-items".into(), "物料全部/模板 CSV".into(),
                                     0xe8eef7, 0x17233a)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.export_csv_file("items.csv");
                         cx.notify();
                     })))
-                .child(self.bom_btn("exp-bin".into(), "结存导出 CSV".into(),
+                .child(self.bom_btn("exp-bin".into(), "结存全部 CSV".into(),
                                     0xe8eef7, 0x17233a)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.export_csv_file("bin.csv");
                         cx.notify();
                     })))
-                .child(self.bom_btn("exp-ledger".into(), "台账导出 CSV".into(),
+                .child(self.bom_btn("exp-ledger".into(), "台账全部 CSV".into(),
                                     0xe8eef7, 0x17233a)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.export_csv_file("ledger.csv");
                         cx.notify();
                     })))
-                .child(self.bom_btn("exp-wo".into(), "工单导出 CSV".into(),
+                .child(self.bom_btn("exp-wo".into(), "工单全部 CSV".into(),
                                     0xe8eef7, 0x17233a)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.export_csv_file("work-orders.csv");
@@ -5900,7 +6029,7 @@ impl Erp {
         // 备份恢复
         let mut backup = panel("数据与备份")
             .child(div().text_sm().text_color(rgb(0x5b6b7f)).child(
-                "数据文件 qd_erp.db 与 exe 同目录，拷贝整个文件夹即可迁移/备份；每天自动在 backup/ 留一份。下载备份为 JSON 且不含登录密码哈希，恢复后需重设密码。恢复会覆盖当前全部数据，恢复前建议先下载一份当前备份。忘记全部密码：exe 同目录放空文件「重置登录密码.flag」，下次启动清空全部登录密码并删除该文件。"))
+                "数据文件 qd_erp.db 与 exe 同目录，拷贝整个文件夹即可迁移/备份；每天自动在 backup/ 留一份（每日保留30份）；恢复/清空/演示前强制快照 pre_*.db（保留10份），快照失败中止操作。下载备份为 JSON（文件名含版本号 v0.11.0）且不含登录密码哈希，恢复后原会话失效并强制设管理员密码。忘记全部密码：exe 同目录放空文件「重置登录密码.flag」，下次启动清空全部登录密码并删除该文件。"))
             .child(div().flex().gap_2().flex_wrap()
                 .child(self.bom_btn("backup-download".into(), "下载完整备份".into(),
                                     0x2563eb, 0xffffff)
@@ -5911,7 +6040,7 @@ impl Erp {
         if self.settings_confirm == "restore" {
             backup = backup.child(div().flex().items_center().gap_2()
                 .child(div().text_sm().text_color(rgb(0xb91c1c))
-                    .child("用上方路径的备份文件覆盖当前全部数据？"))
+                    .child("用上方路径的备份文件覆盖当前全部数据？操作前强制快照到 backup/pre_restore_*.db；恢复后原会话失效并强制设管理员密码。"))
                 .child(self.bom_btn("restore-yes".into(), "确认恢复".into(),
                                     0xdc2626, 0xffffff)
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -5946,9 +6075,9 @@ impl Erp {
             let is_clear = self.settings_confirm == "clear";
             demo = demo.child(div().flex().items_center().gap_2()
                 .child(div().text_sm().text_color(rgb(0xb91c1c)).child(if is_clear {
-                    "清空全部数据？此操作不可撤销（backup/ 有每日备份）。"
+                    "清空全部数据？操作前强制快照到 backup/pre_clear_*.db（保留10份）；保留默认仓库/模板/种子设备，且预置物料与签名人员下次启动会自动补回（停用预置物料不会被删）。"
                 } else {
-                    "恢复演示数据（种子库）？当前数据将被覆盖。"
+                    "恢复演示数据（种子库）？当前数据将被覆盖，操作前强制快照到 backup/pre_demo_*.db；恢复后原会话失效并强制设管理员密码。"
                 }))
                 .child(self.bom_btn("reset-yes".into(), "确认".into(),
                                     0xdc2626, 0xffffff)
