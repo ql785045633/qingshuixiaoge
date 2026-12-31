@@ -1,6 +1,8 @@
-// 荃鼎制造库存 ERP — Rust + GPUI 原生版 v0.5.0
+// 荃鼎制造库存 ERP — Rust + GPUI 原生版 v0.6.0
 // 与 Go 版共用 qd_erp.db（每集合一张表 k/v JSON 行）。
-// v0.5.0：主数据/批次/库存单据可写 + BOM 新建/编辑/定版/升版/复制/子件 BOM/多级展开/纸面（照 Go 版）。
+// v0.6.0：主数据/批次/库存单据/BOM 可写 + 生产通知单新建/编辑/删除/上下两栏纸面
+// SZQD-F-069/逐行生成工单（所选或默认 BOM、无 BOM 手工需求）+ 工单领料/分批完工/
+// 取消关闭退料/删除（照 Go 版，台账只追加）。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use gpui::{
@@ -227,15 +229,15 @@ fn load_data() -> Data {
             s(v, "customer"),
         ], !v.get("is_active").and_then(|x| x.as_bool()).unwrap_or(true), s(v, "id"))).collect()),
     });
-    // 生产通知单
+    // 生产通知单（上下两栏页自绘清单/纸面，此处供计数与搜索）
     d.modules[5] = Some(Module {
         title: "生产通知单",
         cols: vec![("单号", 200.), ("客户", 220.), ("订单号", 180.), ("业务员", 100.), ("日期", 110.), ("产品行数", 90.), ("制表", 100.)],
-        rows: Rc::new(all["notices"].iter().map(|v| row(vec![
+        rows: Rc::new(all["notices"].iter().map(|v| row_key(vec![
             s(v, "id"), s(v, "customer"), s(v, "order_no"), s(v, "salesman"), s(v, "date"),
             v.get("lines").and_then(|x| x.as_array()).map(|a| a.len().to_string()).unwrap_or_default(),
             s(v, "maker"),
-        ], false)).collect()),
+        ], false, s(v, "id"))).collect()),
     });
     // 库存单据
     d.modules[6] = Some(Module {
@@ -350,6 +352,11 @@ enum Field {
     BomLine(usize, usize), // BOM行, 0编码 1名称 2用量 3损耗% 4备注
     BomExplodeQty,
     BomCopy(usize), // 0编码 1名称
+    NoticeHead(usize), // 0单号 1客户 2订单号 3业务员 4日期 5制表 6审核 7备品
+    NoticeLine(usize, usize), // 行, 0编码 1名称 2规格 3凝胶 4基材 5数量 6交期 7备注
+    WoAdd(usize), // 0编码 1名称 2数量
+    WoTransfer(usize), // 需求行本次领料数量
+    WoFinish(usize), // 0完工数量 1成品批号 2到期日
 }
 
 #[derive(Clone, Default)]
@@ -386,6 +393,16 @@ struct Erp {
     bom_explode_qty: String,
     bom_copy: Option<BomCopyUi>,
     bom_confirm: String,
+    notice_sel: String,
+    notice_form: Option<NoticeFormUi>,
+    notice_confirm_delete: bool,
+    gen_form: Option<GenFormUi>,
+    wo_detail: Option<String>,
+    wo_transfer: Option<Vec<String>>,
+    wo_finish: Option<(String, String, String)>,
+    wo_add: Option<WoAddUi>,
+    wo_confirm: String,
+    wo_error: String,
     notice: String,
     logged_in: bool,
     operator: String,
@@ -429,6 +446,16 @@ impl Erp {
             bom_explode_qty: "1000".into(),
             bom_copy: None,
             bom_confirm: String::new(),
+            notice_sel: String::new(),
+            notice_form: None,
+            notice_confirm_delete: false,
+            gen_form: None,
+            wo_detail: None,
+            wo_transfer: None,
+            wo_finish: None,
+            wo_add: None,
+            wo_confirm: String::new(),
+            wo_error: String::new(),
             notice: String::new(),
             data,
         }
@@ -497,6 +524,58 @@ impl Erp {
             Field::BomExplodeQty => &mut self.bom_explode_qty,
             Field::BomCopy(k) => match &mut self.bom_copy {
                 Some(c) => if k == 0 { &mut c.code_q } else { &mut c.name_q },
+                None => &mut self.search,
+            },
+            Field::NoticeHead(k) => {
+                if self.notice_form.is_none() { return &mut self.search; }
+                let f = self.notice_form.as_mut().unwrap();
+                match k {
+                    0 => &mut f.id,
+                    1 => &mut f.customer,
+                    2 => &mut f.order_no,
+                    3 => &mut f.salesman,
+                    4 => &mut f.date,
+                    5 => &mut f.maker,
+                    6 => &mut f.auditor,
+                    _ => &mut f.spare_note,
+                }
+            }
+            Field::NoticeLine(i, k) => {
+                let ok = self.notice_form.as_ref()
+                    .map(|f| i < f.lines.len()).unwrap_or(false);
+                if !ok { return &mut self.search; }
+                let line = &mut self.notice_form.as_mut().unwrap().lines[i];
+                match k {
+                    0 => &mut line.code_q,
+                    1 => &mut line.name_q,
+                    2 => &mut line.spec_desc,
+                    3 => &mut line.gel_spec,
+                    4 => &mut line.substrate,
+                    5 => &mut line.qty,
+                    6 => &mut line.due_date,
+                    _ => &mut line.remark,
+                }
+            }
+            Field::WoAdd(k) => match &mut self.wo_add {
+                Some(a) => match k {
+                    0 => &mut a.code_q,
+                    1 => &mut a.name_q,
+                    _ => &mut a.qty,
+                },
+                None => &mut self.search,
+            },
+            Field::WoTransfer(i) => {
+                let ok = self.wo_transfer.as_ref()
+                    .map(|v| i < v.len()).unwrap_or(false);
+                if !ok { return &mut self.search; }
+                &mut self.wo_transfer.as_mut().unwrap()[i]
+            }
+            Field::WoFinish(k) => match &mut self.wo_finish {
+                Some((qty, batch, expiry)) => match k {
+                    0 => qty,
+                    1 => batch,
+                    _ => expiry,
+                },
                 None => &mut self.search,
             },
             Field::Se(i, k) => {
@@ -576,6 +655,11 @@ impl Erp {
                     Field::BomLine(i, k) => Field::BomLine(i, (k + 1).min(4)),
                     Field::BomExplodeQty => Field::BomExplodeQty,
                     Field::BomCopy(k) => Field::BomCopy((k + 1).min(1)),
+                    Field::NoticeHead(k) => Field::NoticeHead((k + 1).min(7)),
+                    Field::NoticeLine(i, k) => Field::NoticeLine(i, (k + 1).min(7)),
+                    Field::WoAdd(k) => Field::WoAdd((k + 1).min(2)),
+                    Field::WoTransfer(i) => Field::WoTransfer(i + 1),
+                    Field::WoFinish(k) => Field::WoFinish((k + 1).min(2)),
                 };
             }
             _ => {}
@@ -1620,7 +1704,7 @@ impl Erp {
                     .flex_col()
                     .gap_4()
                     .child(div().text_2xl().font_weight(gpui::FontWeight::BOLD).child("荃鼎制造库存 ERP"))
-                    .child(div().text_sm().text_color(rgb(0x5b6b7f)).child("Rust + GPUI 原生版 v0.5.0"))
+                    .child(div().text_sm().text_color(rgb(0x5b6b7f)).child("Rust + GPUI 原生版 v0.6.0"))
                     .child(self.input_box(Field::Name, "姓名", &self.name_input.clone(), "输入姓名", cx))
                     .child(self.input_box(Field::Password, "登录密码", &self.password_input.clone(), "输入密码", cx))
                     .when(!self.message.is_empty(), |d| {
@@ -1676,7 +1760,7 @@ impl Erp {
                 })),
             )
             .child(div().text_sm().text_color(rgb(0x5b6b7f)).child(format!(
-                "与 Go 版共用数据库 {}：物料/仓库/批次/人员/客户/设备可写，库存单据可入库/出库/调拨/冲销，BOM 可新建/编辑/定版/升版/子件展开，生产通知单下一批。",
+                "与 Go 版共用数据库 {}：物料/仓库/批次/人员/客户/设备可写，库存单据可入库/出库/调拨/冲销，BOM 可新建/编辑/定版/升版/子件展开，生产通知单可新建/编辑/生成工单，工单可领料/分批完工/取消关闭退料。",
                 self.data.db_path
             )))
     }
@@ -1866,7 +1950,7 @@ impl Erp {
             .child(div().text_xl().font_weight(gpui::FontWeight::BOLD).child("模型与设置"))
             .child(div().text_color(rgb(0x5b6b7f)).child(format!("数据库：{}", self.data.db_path)))
             .child(div().text_color(rgb(0x5b6b7f)).child(
-                "GPUI 版 v0.5.0：主数据/批次/库存单据可写，BOM 可新建/编辑（定版可直接改）/定版/升版/复制/子件 BOM/多级展开，上下两栏纸面照 BOM.xlsx 版式，与 Go 版共用同一数据库；保存前自动备份到 backup/，检测到 Go 版改动先刷新不覆盖。生产通知单写操作下一批，模板与导出仍在 Go 版。",
+                "GPUI 版 v0.6.0：主数据/批次/库存单据/BOM 可写，生产通知单新建/编辑/删除、上下两栏纸面 SZQD-F-069（标题 22 号、其余 10 号、部门确认固定格式、审核/制表签名调用）、逐行生成工单（所选/默认 BOM、无 BOM 手工需求、直接子件或多级展开、标准领料或直接消耗），工单领料/分批完工/取消关闭退料/删除走只追加台账，与 Go 版共用同一数据库；保存前自动备份到 backup/，检测到 Go 版改动先刷新不覆盖。模板编辑与导出仍在 Go 版。",
             ))
     }
 }
@@ -3414,6 +3498,2560 @@ impl Erp {
     }
 }
 
+// ---------- 生产通知单 / 工单核心（v0.6.0，逐条对齐 Go 版 main.go / index.html） ----------
+// save/generate/transfer/finish/cancel/close/delete 均在克隆上执行，成功才提交回
+// raw/counters：整单拒绝、不落半单（同 Go mutate 回滚）。台账只追加，单据类型同 Go：
+// 领料 Material Transfer for Manufacture / 完工 Manufacture / 退料 Material Return。
+#[derive(Clone, Default)]
+struct NoticeLineInput {
+    item_code: String,
+    spec_desc: String,
+    gel_spec: String,
+    substrate: String,
+    qty: f64,
+    uom: String,
+    due_date: String,
+    remark: String,
+}
+#[derive(Clone, Default)]
+struct NoticeInput {
+    id: String, // 空=自动生成 QDW+日期+6位序号（Go saveNotice）
+    customer: String,
+    order_no: String, // 空=通知单号
+    salesman: String,
+    date: String,
+    lines: Vec<NoticeLineInput>,
+    spare_note: String,
+    payment: Vec<String>,
+    shipping: String,
+    freight: String,
+    auditor: String,
+    maker: String,
+}
+fn notice_lines_of(n: &Value) -> Vec<Value> {
+    n.get("lines").and_then(|x| x.as_array()).cloned().unwrap_or_default()
+}
+fn wo_items_of(w: &Value) -> Vec<Value> {
+    w.get("items").and_then(|x| x.as_array()).cloned().unwrap_or_default()
+}
+/// 通知单状态（Go noticeStatus）：草稿/待生产/生产中/已完成。
+fn notice_status(raw: &HashMap<String, Vec<Value>>, n: &Value) -> &'static str {
+    let lines = notice_lines_of(n);
+    if lines.is_empty() {
+        return "草稿";
+    }
+    let (mut done, mut started) = (0usize, 0usize);
+    for ln in &lines {
+        if let Some(wo) = find_in(raw, "work_orders", "id", &s(ln, "work_order_id")) {
+            if !s(ln, "work_order_id").is_empty() {
+                started += 1;
+                if ["Completed", "Closed"].contains(&s(wo, "status").as_str()) {
+                    done += 1;
+                }
+            }
+        }
+    }
+    if started == 0 {
+        "待生产"
+    } else if done == lines.len() {
+        "已完成"
+    } else {
+        "生产中"
+    }
+}
+/// 新建/编辑生产通知单（Go saveNotice + validateNotice）。
+/// 已生成工单的行：工单关联保留、产品/数量锁定（按行序强制回原值），且不能删行。
+fn save_notice(raw: &mut HashMap<String, Vec<Value>>,
+               counters: &mut serde_json::Map<String, Value>,
+               edit_id: Option<&str>, input: &NoticeInput) -> Result<String, String> {
+    let mut r = raw.clone();
+    let mut c = counters.clone();
+    let out = (|| -> Result<String, String> {
+        let customer = input.customer.trim().to_string();
+        if customer.is_empty() {
+            return Err("客户名称必填".into());
+        }
+        if input.lines.is_empty() {
+            return Err("至少要有一行产品".into());
+        }
+        let cur = match edit_id {
+            Some(eid) => Some(find_in(&r, "notices", "id", eid)
+                .ok_or_else(|| format!("生产通知单 {eid} 不存在"))?.clone()),
+            None => None,
+        };
+        let cur_lines = cur.as_ref().map(notice_lines_of).unwrap_or_default();
+        // 已生成工单的行不能删除（Go 按行序锁定；此处再校验工单关联不丢失）
+        for cl in &cur_lines {
+            let wo_id = s(cl, "work_order_id");
+            if !wo_id.is_empty()
+                && find_in(&r, "work_orders", "id", &wo_id).is_some()
+                && input.lines.len() < cur_lines.len()
+                && cur_lines.iter().position(|x| s(x, "work_order_id") == wo_id)
+                    .map(|p| p >= input.lines.len()).unwrap_or(false) {
+                return Err(format!("已生成工单 {wo_id} 的行不能删除"));
+            }
+        }
+        let mut lines_json: Vec<Value> = Vec::new();
+        for (i, ln) in input.lines.iter().enumerate() {
+            let locked = cur_lines.get(i)
+                .filter(|cl| !s(cl, "work_order_id").is_empty()
+                    && find_in(&r, "work_orders", "id", &s(cl, "work_order_id")).is_some())
+                .cloned();
+            let (code, qty) = match &locked {
+                Some(cl) => (s(cl, "item_code"), fnum(cl, "qty")),
+                None => (ln.item_code.trim().to_string(), ln.qty),
+            };
+            let it = find_in(&r, "items", "code", &code)
+                .ok_or_else(|| format!(
+                    "第 {} 行产品 {code} 不在物料主数据中，请先建物料或从下拉选择", i + 1))?
+                .clone();
+            if qty <= EPS {
+                return Err(format!("第 {} 行订单数量必须大于 0", i + 1));
+            }
+            let mut o = serde_json::Map::new();
+            o.insert("item_code".into(), Value::String(code));
+            set_opt(&mut o, "spec_desc", ln.spec_desc.trim());
+            set_opt(&mut o, "gel_spec", ln.gel_spec.trim());
+            set_opt(&mut o, "substrate", ln.substrate.trim());
+            o.insert("qty".into(), json_num(qty));
+            let uom = if ln.uom.trim().is_empty() { s(&it, "uom") } else { ln.uom.trim().into() };
+            set_opt(&mut o, "uom", &uom);
+            set_opt(&mut o, "due_date", ln.due_date.trim());
+            set_opt(&mut o, "remark", ln.remark.trim());
+            if let Some(cl) = &locked {
+                o.insert("work_order_id".into(), Value::String(s(cl, "work_order_id")));
+            }
+            lines_json.push(Value::Object(o));
+        }
+        let (id, created) = match (&cur, edit_id) {
+            (Some(cur), Some(eid)) => (eid.to_string(), s(cur, "created_at")),
+            _ => {
+                let mut id = input.id.trim().to_string();
+                if id.is_empty() {
+                    let n = c.get("QDW").and_then(|x| x.as_i64()).unwrap_or(0) + 1;
+                    c.insert("QDW".into(), serde_json::json!(n));
+                    id = format!("QDW{}{:06}", today_str().replace('-', ""), n);
+                }
+                if find_in(&r, "notices", "id", &id).is_some() {
+                    return Err(format!("生产通知单号 {id} 已存在"));
+                }
+                (id, now_str())
+            }
+        };
+        let mut o = serde_json::Map::new();
+        o.insert("id".into(), Value::String(id.clone()));
+        o.insert("customer".into(), Value::String(customer));
+        let order_no = if input.order_no.trim().is_empty() && cur.is_none() {
+            id.clone()
+        } else {
+            input.order_no.trim().to_string()
+        };
+        set_opt(&mut o, "order_no", &order_no);
+        set_opt(&mut o, "salesman", input.salesman.trim());
+        let date = if input.date.trim().is_empty() { today_str() } else { input.date.trim().into() };
+        o.insert("date".into(), Value::String(date));
+        o.insert("lines".into(), Value::Array(lines_json));
+        set_opt(&mut o, "spare_note", input.spare_note.trim());
+        // 部门确认固定格式打印签名、不填写（Go 纸面固定两行）；已有 confirm 数据原样保留
+        if let Some(cur) = &cur {
+            for k in ["confirm", "confirm_date"] {
+                if let Some(v) = cur.get(k) {
+                    if v.as_object().map(|m| !m.is_empty()).unwrap_or(false) {
+                        o.insert(k.into(), v.clone());
+                    }
+                }
+            }
+        }
+        let payment: Vec<Value> = input.payment.iter()
+            .map(|p| Value::String(p.clone())).collect();
+        if !payment.is_empty() {
+            o.insert("payment".into(), Value::Array(payment));
+        }
+        set_opt(&mut o, "shipping", input.shipping.trim());
+        set_opt(&mut o, "freight", input.freight.trim());
+        set_opt(&mut o, "auditor", input.auditor.trim());
+        set_opt(&mut o, "maker", input.maker.trim());
+        o.insert("created_at".into(), Value::String(created));
+        o.insert("modified_at".into(), Value::String(now_str()));
+        let notices = r.entry("notices".into()).or_default();
+        match notices.iter().position(|v| s(v, "id") == id) {
+            Some(pos) => notices[pos] = Value::Object(o),
+            None => notices.push(Value::Object(o)),
+        }
+        Ok(id)
+    })()?;
+    *raw = r;
+    *counters = c;
+    Ok(out)
+}
+/// 删除通知单（Go DELETE）：已生成未取消工单不能删。
+fn delete_notice(raw: &mut HashMap<String, Vec<Value>>, id: &str) -> Result<(), String> {
+    let n = find_in(raw, "notices", "id", id)
+        .ok_or_else(|| format!("生产通知单 {id} 不存在"))?.clone();
+    for ln in notice_lines_of(&n) {
+        let wo_id = s(&ln, "work_order_id");
+        if let Some(wo) = find_in(raw, "work_orders", "id", &wo_id) {
+            if !wo_id.is_empty() && s(wo, "status") != "Cancelled" {
+                return Err(format!("已生成工单 {wo_id}，不能删除通知单"));
+            }
+        }
+    }
+    if let Some(notices) = raw.get_mut("notices") {
+        notices.retain(|v| s(v, "id") != id);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Default)]
+struct WoCreateInput {
+    production_item: String,
+    bom_id: String, // 空=默认 BOM（no_bom 时忽略）
+    no_bom: bool,
+    qty: f64,
+    source_warehouse: String,
+    wip_warehouse: String,
+    fg_warehouse: String,
+    skip_transfer: bool, // 直接消耗源仓
+    explode: bool,       // 多级展开到原材料
+    notice_id: String,
+    planned_start: String,
+    planned_end: String,
+    description: String,
+}
+/// 建工单（Go createWorkOrder）：有 BOM 按所选/默认 BOM 生成需求（直接子件或
+/// 多级展开），无 BOM（no_bom）需求手工添加、可不加物料直接完工。
+fn create_work_order(raw: &mut HashMap<String, Vec<Value>>,
+                     counters: &mut serde_json::Map<String, Value>,
+                     input: &WoCreateInput) -> Result<String, String> {
+    let mut r = raw.clone();
+    let mut c = counters.clone();
+    let out = (|| -> Result<String, String> {
+        let it = find_in(&r, "items", "code", &input.production_item)
+            .ok_or_else(|| format!("生产物料 {} 不存在", input.production_item))?.clone();
+        let _ = &it;
+        if input.qty <= EPS {
+            return Err("工单数量必须大于 0".into());
+        }
+        let mut bom: Option<Value> = None;
+        let mut bom_id = String::new();
+        if !input.no_bom {
+            let found = if input.bom_id.trim().is_empty() {
+                default_bom(&r, &input.production_item)
+            } else {
+                find_in(&r, "boms", "id", input.bom_id.trim()).cloned()
+            };
+            let b = found.ok_or_else(|| if input.bom_id.trim().is_empty() {
+                format!("物料 {} 没有可用的 BOM，请先建 BOM，或勾选不引用 BOM", input.production_item)
+            } else {
+                format!("BOM {} 不存在", input.bom_id.trim())
+            })?;
+            if s(&b, "item_code") != input.production_item {
+                return Err(format!("所选 BOM 不属于物料 {}", input.production_item));
+            }
+            if !fbool(&b, "is_active") {
+                return Err("所选 BOM 已停用".into());
+            }
+            bom_id = s(&b, "id");
+            bom = Some(b);
+        }
+        for wh in [&input.source_warehouse, &input.wip_warehouse, &input.fg_warehouse] {
+            check_warehouse_usable(&r, wh)?;
+        }
+        let mut items_json: Vec<Value> = Vec::new();
+        if let Some(b) = &bom {
+            for req in explode_bom(&r, b, input.qty, input.explode) {
+                let src = if req.source_warehouse.is_empty() {
+                    input.source_warehouse.clone()
+                } else {
+                    req.source_warehouse.clone()
+                };
+                let mut o = serde_json::Map::new();
+                o.insert("item_code".into(), Value::String(req.item_code));
+                o.insert("required_qty".into(), serde_json::json!(req.qty));
+                o.insert("transferred_qty".into(), serde_json::json!(0));
+                o.insert("consumed_qty".into(), serde_json::json!(0));
+                o.insert("source_warehouse".into(), Value::String(src));
+                o.insert("uom".into(), Value::String(req.uom));
+                items_json.push(Value::Object(o));
+            }
+        }
+        let id = next_id(&mut c, "WO");
+        let mut o = serde_json::Map::new();
+        o.insert("id".into(), Value::String(id.clone()));
+        o.insert("production_item".into(), Value::String(input.production_item.clone()));
+        o.insert("bom_id".into(), Value::String(bom_id));
+        o.insert("qty".into(), json_num(input.qty));
+        o.insert("produced_qty".into(), serde_json::json!(0));
+        o.insert("status".into(), Value::String("Not Started".into()));
+        set_opt(&mut o, "planned_start", input.planned_start.trim());
+        set_opt(&mut o, "planned_end", input.planned_end.trim());
+        o.insert("source_warehouse".into(), Value::String(input.source_warehouse.clone()));
+        o.insert("wip_warehouse".into(), Value::String(input.wip_warehouse.clone()));
+        o.insert("fg_warehouse".into(), Value::String(input.fg_warehouse.clone()));
+        o.insert("skip_transfer".into(), Value::Bool(input.skip_transfer));
+        o.insert("explode".into(), Value::Bool(input.explode));
+        if input.no_bom {
+            o.insert("no_bom".into(), Value::Bool(true));
+        }
+        o.insert("items".into(), Value::Array(items_json));
+        set_opt(&mut o, "description", input.description.trim());
+        set_opt(&mut o, "notice_id", input.notice_id.trim());
+        o.insert("created_at".into(), Value::String(now_str()));
+        o.insert("modified_at".into(), Value::String(now_str()));
+        r.entry("work_orders".into()).or_default().push(Value::Object(o));
+        Ok(id)
+    })()?;
+    *raw = r;
+    *counters = c;
+    Ok(out)
+}
+/// 为通知单指定行生成工单（Go generateNoticeWOs 的逐行版：每行可选所选/默认 BOM
+/// 或不引用 BOM）。choices=(行序, bom选择) bom选择 ""=默认、"NONE"=不引用、其余=BOM id；
+/// choices 为空=全部未生成行按默认 BOM（无 BOM 自动不引用，同 Go 批量生成）。
+fn generate_notice_wos(raw: &mut HashMap<String, Vec<Value>>,
+                       counters: &mut serde_json::Map<String, Value>,
+                       notice_id: &str, choices: &[(usize, String)],
+                       src_wh: &str, wip_wh: &str, fg_wh: &str,
+                       explode: bool, skip_transfer: bool)
+    -> Result<Vec<String>, String> {
+    let mut r = raw.clone();
+    let mut c = counters.clone();
+    let out = (|| -> Result<Vec<String>, String> {
+        let n = find_in(&r, "notices", "id", notice_id)
+            .ok_or_else(|| format!("生产通知单 {notice_id} 不存在"))?.clone();
+        let lines = notice_lines_of(&n);
+        let targets: Vec<(usize, String)> = if choices.is_empty() {
+            lines.iter().enumerate()
+                .filter(|(_, ln)| {
+                    let wo_id = s(ln, "work_order_id");
+                    wo_id.is_empty() || find_in(&r, "work_orders", "id", &wo_id).is_none()
+                })
+                .map(|(i, _)| (i, String::new())).collect()
+        } else {
+            choices.to_vec()
+        };
+        if targets.is_empty() {
+            return Err("没有可生成工单的行（都已生成过）".into());
+        }
+        let mut created: Vec<String> = Vec::new();
+        for (idx, choice) in &targets {
+            let ln = lines.get(*idx)
+                .ok_or_else(|| format!("第 {} 行不存在", idx + 1))?.clone();
+            let wo_id = s(&ln, "work_order_id");
+            if !wo_id.is_empty() && find_in(&r, "work_orders", "id", &wo_id).is_some() {
+                return Err(format!("第 {} 行已生成工单 {wo_id}", idx + 1));
+            }
+            let code = s(&ln, "item_code");
+            let (no_bom, bom_id) = if choice == "NONE" {
+                (true, String::new())
+            } else if choice.trim().is_empty() {
+                (default_bom(&r, &code).is_none(), String::new())
+            } else {
+                (false, choice.trim().to_string())
+            };
+            let new_wo = create_work_order(&mut r, &mut c, &WoCreateInput {
+                production_item: code,
+                bom_id,
+                no_bom,
+                qty: fnum(&ln, "qty"),
+                source_warehouse: src_wh.into(),
+                wip_warehouse: wip_wh.into(),
+                fg_warehouse: fg_wh.into(),
+                skip_transfer,
+                explode,
+                notice_id: notice_id.into(),
+                planned_start: String::new(),
+                planned_end: s(&ln, "due_date"),
+                description: format!("生产通知单 {notice_id}"),
+            })?;
+            if let Some(notices) = r.get_mut("notices") {
+                if let Some(nv) = notices.iter_mut().find(|v| s(v, "id") == notice_id) {
+                    if let Some(arr) = nv.get_mut("lines").and_then(|x| x.as_array_mut()) {
+                        if let Some(o) = arr[*idx].as_object_mut() {
+                            o.insert("work_order_id".into(), Value::String(new_wo.clone()));
+                        }
+                    }
+                    if let Some(o) = nv.as_object_mut() {
+                        o.insert("modified_at".into(), Value::String(now_str()));
+                    }
+                }
+            }
+            created.push(new_wo);
+        }
+        Ok(created)
+    })()?;
+    *raw = r;
+    *counters = c;
+    Ok(out)
+}
+/// 手工添加需求物料（Go POST /work-orders/{id}/items）。
+fn add_wo_item(raw: &mut HashMap<String, Vec<Value>>, wo_id: &str,
+               item_code: &str, qty: f64, source_wh: &str) -> Result<(), String> {
+    let mut r = raw.clone();
+    let out = (|| -> Result<(), String> {
+        let wo = find_in(&r, "work_orders", "id", wo_id)
+            .ok_or_else(|| format!("工单 {wo_id} 不存在"))?.clone();
+        if ["Completed", "Closed", "Cancelled"].contains(&s(&wo, "status").as_str()) {
+            return Err("工单已结束，不能再加需求物料".into());
+        }
+        let it = find_in(&r, "items", "code", item_code)
+            .ok_or_else(|| format!("物料 {item_code} 不存在"))?.clone();
+        if qty <= EPS {
+            return Err("需求数量必须大于 0".into());
+        }
+        let src = if source_wh.trim().is_empty() {
+            s(&wo, "source_warehouse")
+        } else {
+            source_wh.trim().to_string()
+        };
+        check_warehouse_usable(&r, &src)?;
+        if let Some(wos) = r.get_mut("work_orders") {
+            if let Some(wv) = wos.iter_mut().find(|v| s(v, "id") == wo_id) {
+                let mut o = serde_json::Map::new();
+                o.insert("item_code".into(), Value::String(item_code.into()));
+                o.insert("required_qty".into(), json_num(qty));
+                o.insert("transferred_qty".into(), serde_json::json!(0));
+                o.insert("consumed_qty".into(), serde_json::json!(0));
+                o.insert("source_warehouse".into(), Value::String(src));
+                o.insert("uom".into(), Value::String(s(&it, "uom")));
+                if let Some(arr) = wv.get_mut("items").and_then(|x| x.as_array_mut()) {
+                    arr.push(Value::Object(o));
+                } else if let Some(obj) = wv.as_object_mut() {
+                    obj.insert("items".into(), Value::Array(vec![Value::Object(o)]));
+                }
+                if let Some(obj) = wv.as_object_mut() {
+                    obj.insert("modified_at".into(), Value::String(now_str()));
+                }
+            }
+        }
+        Ok(())
+    })()?;
+    *raw = r;
+    Ok(out)
+}
+fn update_wo(raw: &mut HashMap<String, Vec<Value>>, wo_id: &str,
+             f: impl FnOnce(&mut serde_json::Map<String, Value>)) {
+    if let Some(wos) = raw.get_mut("work_orders") {
+        if let Some(wv) = wos.iter_mut().find(|v| s(v, "id") == wo_id) {
+            if let Some(obj) = wv.as_object_mut() {
+                f(obj);
+                obj.insert("modified_at".into(), Value::String(now_str()));
+            }
+        }
+    }
+}
+/// 领料（Go transferMaterial）：源仓→在制仓，FEFO、过期拦截、部分领料；
+/// lines=(需求行序, 本次数量)。源仓即在制仓的行物料已在在制仓，只记已领不走台账
+/// （Go 版此情形会报源/目标仓相同；此处按已在在制仓处理，结存不变）。
+fn transfer_material(raw: &mut HashMap<String, Vec<Value>>,
+                     counters: &mut serde_json::Map<String, Value>,
+                     wo_id: &str, lines: &[(usize, f64)]) -> Result<String, String> {
+    let mut r = raw.clone();
+    let mut c = counters.clone();
+    let out = (|| -> Result<String, String> {
+        let wo = find_in(&r, "work_orders", "id", wo_id)
+            .ok_or_else(|| format!("工单 {wo_id} 不存在"))?.clone();
+        if fbool(&wo, "skip_transfer") {
+            return Err("该工单为直接消耗模式，不需要领料，完工时直接扣原材料仓".into());
+        }
+        if !["Not Started", "In Process"].contains(&s(&wo, "status").as_str()) {
+            return Err(format!("工单状态为 {}，不能领料", s(&wo, "status")));
+        }
+        let items = wo_items_of(&wo);
+        let wip = s(&wo, "wip_warehouse");
+        let mut se_lines: Vec<SeInputLine> = Vec::new();
+        let mut updates: Vec<(usize, f64)> = Vec::new();
+        for (idx, qty) in lines {
+            if *qty <= EPS {
+                continue;
+            }
+            let it = items.get(*idx)
+                .ok_or_else(|| format!("需求第 {} 行不存在", idx + 1))?.clone();
+            let remain = fnum(&it, "required_qty") - fnum(&it, "transferred_qty");
+            if *qty > remain + 1e-6 {
+                return Err(format!("物料 {} 领料 {} 超过未领需求 {}",
+                    s(&it, "item_code"), fmt_qty(*qty), fmt_qty(round_p(remain, 6))));
+            }
+            if s(&it, "source_warehouse") != wip {
+                se_lines.push(SeInputLine {
+                    item_code: s(&it, "item_code"), qty: *qty,
+                    source_warehouse: s(&it, "source_warehouse"),
+                    target_warehouse: wip.clone(),
+                    ..Default::default()
+                });
+            }
+            updates.push((*idx, *qty));
+        }
+        if updates.is_empty() {
+            return Err("没有要领的物料".into());
+        }
+        let se_id = if se_lines.is_empty() {
+            String::new() // 全部已在在制仓：无台账移动
+        } else {
+            create_stock_entry_wo(&mut r, &mut c,
+                "Material Transfer for Manufacture", wo_id,
+                &format!("工单领料 {wo_id}"), &se_lines)?
+        };
+        update_wo(&mut r, wo_id, |obj| {
+            if let Some(arr) = obj.get_mut("items").and_then(|x| x.as_array_mut()) {
+                for (idx, qty) in &updates {
+                    if let Some(o) = arr[*idx].as_object_mut() {
+                        let cur = o.get("transferred_qty").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                        o.insert("transferred_qty".into(),
+                            serde_json::json!(round_p(cur + qty, 6)));
+                    }
+                }
+            }
+            obj.insert("status".into(), Value::String("In Process".into()));
+            if obj.get("actual_start").and_then(|x| x.as_str()).unwrap_or("").is_empty() {
+                obj.insert("actual_start".into(), Value::String(now_str()));
+            }
+        });
+        Ok(se_id)
+    })()?;
+    *raw = r;
+    *counters = c;
+    Ok(out)
+}
+/// 完工入库（Go finishWorkOrder）：按完工比例消耗在制仓（直接消耗模式扣源仓），
+/// 成品入成品仓生成批次；分批完工，未领足/超额完工拦截；无需求物料可直接完工。
+fn finish_work_order(raw: &mut HashMap<String, Vec<Value>>,
+                     counters: &mut serde_json::Map<String, Value>,
+                     wo_id: &str, qty: f64, batch_no: &str, expiry_date: &str)
+    -> Result<String, String> {
+    let mut r = raw.clone();
+    let mut c = counters.clone();
+    let out = (|| -> Result<String, String> {
+        let wo = find_in(&r, "work_orders", "id", wo_id)
+            .ok_or_else(|| format!("工单 {wo_id} 不存在"))?.clone();
+        if !["Not Started", "In Process"].contains(&s(&wo, "status").as_str()) {
+            return Err(format!("工单状态为 {}，不能完工", s(&wo, "status")));
+        }
+        if qty <= EPS {
+            return Err("完工数量必须大于 0".into());
+        }
+        let wo_qty = fnum(&wo, "qty");
+        let produced = fnum(&wo, "produced_qty");
+        if produced + qty > wo_qty + 1e-6 {
+            return Err(format!("完工数量超过工单剩余 {}", fmt_qty(round_p(wo_qty - produced, 6))));
+        }
+        let skip = fbool(&wo, "skip_transfer");
+        let wip = s(&wo, "wip_warehouse");
+        let items = wo_items_of(&wo);
+        // 先算各物料本次应耗并校验（已领足 + FEFO 可用、过期拦截），全部通过才过账
+        let mut cons: Vec<(usize, f64, Vec<(String, f64)>)> = Vec::new();
+        for (i, it) in items.iter().enumerate() {
+            let mut target = round_p(fnum(it, "required_qty") * (produced + qty) / wo_qty, 6);
+            if produced + qty >= wo_qty - EPS {
+                target = fnum(it, "required_qty");
+            }
+            let need = round_p(target - fnum(it, "consumed_qty"), 6);
+            if need <= EPS {
+                continue;
+            }
+            if !skip && fnum(it, "transferred_qty") + 1e-6 < target {
+                return Err(format!(
+                    "物料 {} 已领 {}，不足以完工 {}（累计需耗 {}），请先领料",
+                    s(it, "item_code"), fmt_qty(fnum(it, "transferred_qty")),
+                    fmt_qty(qty), fmt_qty(target)));
+            }
+            let wh = if skip { s(it, "source_warehouse") } else { wip.clone() };
+            let allocs = allocate(&r, &s(it, "item_code"), &wh, need, "", true)?;
+            cons.push((i, need, allocs));
+        }
+        let fg_item = find_in(&r, "items", "code", &s(&wo, "production_item"))
+            .ok_or_else(|| format!("生产物料 {} 不存在", s(&wo, "production_item")))?.clone();
+        let fg_batch = ensure_batch(&mut r, &mut c, &fg_item, batch_no, &today_str(), expiry_date)?;
+        let se_id = next_id(&mut c, "SE");
+        let mut details: Vec<Value> = Vec::new();
+        let mut total_cost = 0.0;
+        for (idx, _need, allocs) in &cons {
+            let it = &items[*idx];
+            let wh = if skip { s(it, "source_warehouse") } else { wip.clone() };
+            for (batch, q) in allocs {
+                let rate = post_sle(&mut r, &mut c, &se_id, "Manufacture", wo_id,
+                    &s(it, "item_code"), &wh, batch, -*q, 0.0)?;
+                let amt = round_p(q * rate, 4);
+                total_cost += amt;
+                let mut d = serde_json::Map::new();
+                d.insert("item_code".into(), Value::String(s(it, "item_code")));
+                d.insert("qty".into(), serde_json::json!(q));
+                d.insert("uom".into(), Value::String(s(it, "uom")));
+                d.insert("source_warehouse".into(), Value::String(wh.clone()));
+                d.insert("batch_no".into(), Value::String(batch.clone()));
+                d.insert("rate".into(), serde_json::json!(round_p(rate, 6)));
+                d.insert("amount".into(), serde_json::json!(amt));
+                details.push(Value::Object(d));
+            }
+        }
+        let fg_rate = if qty > EPS { round_p(total_cost / qty, 6) } else { 0.0 };
+        post_sle(&mut r, &mut c, &se_id, "Manufacture", wo_id,
+            &s(&wo, "production_item"), &s(&wo, "fg_warehouse"), &fg_batch, qty, fg_rate)?;
+        let mut d = serde_json::Map::new();
+        d.insert("item_code".into(), Value::String(s(&wo, "production_item")));
+        d.insert("qty".into(), json_num(qty));
+        d.insert("uom".into(), Value::String(s(&fg_item, "uom")));
+        d.insert("target_warehouse".into(), Value::String(s(&wo, "fg_warehouse")));
+        d.insert("batch_no".into(), Value::String(fg_batch));
+        d.insert("rate".into(), serde_json::json!(fg_rate));
+        d.insert("amount".into(), serde_json::json!(round_p(total_cost, 4)));
+        details.push(Value::Object(d));
+        let mut se = serde_json::Map::new();
+        se.insert("id".into(), Value::String(se_id.clone()));
+        se.insert("purpose".into(), Value::String("Manufacture".into()));
+        se.insert("posting_date".into(), Value::String(today_str()));
+        se.insert("work_order_id".into(), Value::String(wo_id.into()));
+        se.insert("status".into(), Value::String("Submitted".into()));
+        se.insert("details".into(), Value::Array(details));
+        se.insert("remarks".into(), Value::String(format!("工单完工 {wo_id}")));
+        se.insert("created_at".into(), Value::String(now_str()));
+        r.entry("stock_entries".into()).or_default().push(Value::Object(se));
+        let new_produced = round_p(produced + qty, 6);
+        update_wo(&mut r, wo_id, |obj| {
+            if let Some(arr) = obj.get_mut("items").and_then(|x| x.as_array_mut()) {
+                for (idx, need, _) in &cons {
+                    if let Some(o) = arr[*idx].as_object_mut() {
+                        let cur = o.get("consumed_qty").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                        o.insert("consumed_qty".into(),
+                            serde_json::json!(round_p(cur + need, 6)));
+                    }
+                }
+            }
+            obj.insert("produced_qty".into(), serde_json::json!(new_produced));
+            if obj.get("actual_start").and_then(|x| x.as_str()).unwrap_or("").is_empty() {
+                obj.insert("actual_start".into(), Value::String(now_str()));
+            }
+            if new_produced >= wo_qty - EPS {
+                obj.insert("status".into(), Value::String("Completed".into()));
+                obj.insert("actual_end".into(), Value::String(now_str()));
+            } else {
+                obj.insert("status".into(), Value::String("In Process".into()));
+            }
+        });
+        Ok(se_id)
+    })()?;
+    *raw = r;
+    *counters = c;
+    Ok(out)
+}
+/// 取消/关闭退料：已领未耗自动退回源仓（Material Return，过期批也可退回）；
+/// 源仓即在制仓的行物料本就在源仓，不走台账。
+fn return_wo_materials(r: &mut HashMap<String, Vec<Value>>,
+                       c: &mut serde_json::Map<String, Value>,
+                       wo: &Value, remarks: &str) -> Result<(), String> {
+    if fbool(wo, "skip_transfer") {
+        return Ok(());
+    }
+    let wip = s(wo, "wip_warehouse");
+    let mut lines: Vec<SeInputLine> = Vec::new();
+    for it in wo_items_of(wo) {
+        let back = round_p(fnum(&it, "transferred_qty") - fnum(&it, "consumed_qty"), 6);
+        if back > EPS && s(&it, "source_warehouse") != wip {
+            lines.push(SeInputLine {
+                item_code: s(&it, "item_code"), qty: back,
+                source_warehouse: wip.clone(),
+                target_warehouse: s(&it, "source_warehouse"),
+                ..Default::default()
+            });
+        }
+    }
+    if !lines.is_empty() {
+        create_stock_entry_wo(r, c, "Material Return", &s(wo, "id"), remarks, &lines)?;
+    }
+    Ok(())
+}
+/// 取消工单（Go cancelWorkOrder）：已完工不能取消、只能关闭；已领未耗退回源仓。
+fn cancel_work_order(raw: &mut HashMap<String, Vec<Value>>,
+                     counters: &mut serde_json::Map<String, Value>,
+                     wo_id: &str) -> Result<(), String> {
+    let mut r = raw.clone();
+    let mut c = counters.clone();
+    let out = (|| -> Result<(), String> {
+        let wo = find_in(&r, "work_orders", "id", wo_id)
+            .ok_or_else(|| format!("工单 {wo_id} 不存在"))?.clone();
+        if ["Completed", "Cancelled", "Closed"].contains(&s(&wo, "status").as_str()) {
+            return Err(format!("工单状态为 {}，不能取消", s(&wo, "status")));
+        }
+        if fnum(&wo, "produced_qty") > EPS {
+            return Err(format!("工单已完工 {}，不能取消；可改为关闭（剩余不再生产）",
+                fmt_qty(fnum(&wo, "produced_qty"))));
+        }
+        return_wo_materials(&mut r, &mut c, &wo, &format!("工单取消退料 {wo_id}"))?;
+        update_wo(&mut r, wo_id, |obj| {
+            obj.insert("status".into(), Value::String("Cancelled".into()));
+        });
+        Ok(())
+    })()?;
+    *raw = r;
+    *counters = c;
+    Ok(out)
+}
+/// 关闭工单（Go closeWorkOrder）：剩余不再生产，在制仓余料退回源仓。
+fn close_work_order(raw: &mut HashMap<String, Vec<Value>>,
+                    counters: &mut serde_json::Map<String, Value>,
+                    wo_id: &str) -> Result<(), String> {
+    let mut r = raw.clone();
+    let mut c = counters.clone();
+    let out = (|| -> Result<(), String> {
+        let wo = find_in(&r, "work_orders", "id", wo_id)
+            .ok_or_else(|| format!("工单 {wo_id} 不存在"))?.clone();
+        if ["Completed", "Cancelled", "Closed"].contains(&s(&wo, "status").as_str()) {
+            return Err(format!("工单状态为 {}，不能关闭", s(&wo, "status")));
+        }
+        return_wo_materials(&mut r, &mut c, &wo, &format!("工单关闭退料 {wo_id}"))?;
+        update_wo(&mut r, wo_id, |obj| {
+            obj.insert("status".into(), Value::String("Closed".into()));
+            obj.insert("actual_end".into(), Value::String(now_str()));
+        });
+        Ok(())
+    })()?;
+    *raw = r;
+    *counters = c;
+    Ok(out)
+}
+/// 删除工单（Go DELETE）：只有未开工可删。
+fn delete_work_order(raw: &mut HashMap<String, Vec<Value>>, wo_id: &str) -> Result<(), String> {
+    let wo = find_in(raw, "work_orders", "id", wo_id)
+        .ok_or_else(|| format!("工单 {wo_id} 不存在"))?.clone();
+    if s(&wo, "status") != "Not Started" || fnum(&wo, "produced_qty") > 0.0 {
+        return Err("只有未开工工单可删除，其余请取消/关闭".into());
+    }
+    if let Some(wos) = raw.get_mut("work_orders") {
+        wos.retain(|v| s(v, "id") != wo_id);
+    }
+    Ok(())
+}
+/// 人员签名 data URI 解码（people.signature，SVG/PNG 等 base64）供 GPUI img 显示；
+/// 无签名/格式不对返回 None，纸面回退显示姓名。
+fn decode_signature(data_uri: &str) -> Option<(gpui::ImageFormat, Vec<u8>)> {
+    let (head, b64) = data_uri.split_once(',')?;
+    if !head.starts_with("data:") || !head.ends_with(";base64") {
+        return None;
+    }
+    let mime = head.trim_start_matches("data:").trim_end_matches(";base64");
+    let format = gpui::ImageFormat::from_mime_type(mime)?;
+    let mut vals: Vec<u8> = Vec::new();
+    for ch in b64.bytes() {
+        let v = match ch {
+            b'A'..=b'Z' => ch - b'A',
+            b'a'..=b'z' => ch - b'a' + 26,
+            b'0'..=b'9' => ch - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            b'\n' | b'\r' | b' ' => continue,
+            _ => return None,
+        };
+        vals.push(v);
+    }
+    let mut out: Vec<u8> = Vec::new();
+    for chunk in vals.chunks(4) {
+        if chunk.len() < 2 {
+            return None;
+        }
+        let n = chunk.iter().fold(0u32, |a, v| (a << 6) | *v as u32)
+            << (6 * (4 - chunk.len()));
+        out.push((n >> 16) as u8);
+        if chunk.len() > 2 {
+            out.push((n >> 8) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push(n as u8);
+        }
+    }
+    if out.is_empty() { None } else { Some((format, out)) }
+}
+
+
+// ---------- 生产通知单 / 工单界面（v0.6.0） ----------
+const PAY_OPTS: [&str; 7] = ["阿里平台", "货到付款", "现金", "含税", "月结", "全款",
+    "订金 % +尾款出货前付清"];
+const SHIP_OPTS: [&str; 3] = ["快递", "物流", "国际货代"];
+const FREIGHT_OPTS: [&str; 3] = ["我司承担", "到付", "客户已预付"];
+#[derive(Clone, Default)]
+struct NoticeLineUi {
+    code_q: String,
+    name_q: String,
+    item_code: String,
+    item_name: String,
+    uom: String,
+    spec_desc: String,
+    gel_spec: String,
+    substrate: String,
+    qty: String,
+    due_date: String,
+    remark: String,
+    locked_wo: String, // 已生成工单：产品/数量锁定、不能删行
+}
+#[derive(Clone)]
+struct NoticeFormUi {
+    edit_id: Option<String>,
+    id: String,
+    customer: String,
+    order_no: String,
+    salesman: String,
+    date: String,
+    maker: String,
+    auditor: String,
+    spare_note: String,
+    payment: Vec<String>,
+    shipping: String,
+    freight: String,
+    lines: Vec<NoticeLineUi>,
+    error: String,
+}
+#[derive(Clone)]
+struct GenLineUi {
+    idx: usize,
+    item_code: String,
+    item_name: String,
+    qty: f64,
+    uom: String,
+    bom_choice: String, // ""=默认 BOM、"NONE"=不引用、其余=BOM id
+    bom_options: Vec<String>,
+}
+#[derive(Clone)]
+struct GenFormUi {
+    notice_id: String,
+    lines: Vec<GenLineUi>,
+    source_warehouse: String,
+    wip_warehouse: String,
+    fg_warehouse: String,
+    explode: bool,
+    skip_transfer: bool,
+    error: String,
+}
+#[derive(Clone, Default)]
+struct WoAddUi {
+    code_q: String,
+    name_q: String,
+    item_code: String,
+    item_name: String,
+    uom: String,
+    qty: String,
+    source_warehouse: String,
+}
+
+impl Erp {
+    fn wo_perm_ok(&mut self) -> bool {
+        if self.has_perm("workorders") {
+            true
+        } else {
+            self.notice = format!("操作人 {} 没有生产通知单/工单权限，请在基础信息-人员里开通",
+                self.operator);
+            false
+        }
+    }
+    /// 保存并刷新（并发检测/每日备份在 save_data，同 BOM persist）。
+    fn persist(&mut self, raw: HashMap<String, Vec<Value>>,
+               counters: serde_json::Map<String, Value>) -> Result<(), String> {
+        match save_data(&self.data, &raw, &counters) {
+            Ok(_) => {
+                self.data = load_data();
+                self.refilter();
+                Ok(())
+            }
+            Err(e) if e == "EXTERNAL_CHANGED" => {
+                self.data = load_data();
+                self.refilter();
+                self.notice = "数据已被 Go 版/其他程序更新，已刷新最新数据，请重新操作（未覆盖对方数据）".into();
+                Err(e)
+            }
+            Err(e) => Err(e),
+        }
+    }
+    fn people_names(&self) -> Vec<String> {
+        rows_of(&self.data.raw, "people").iter()
+            .filter(|v| !fbool(v, "disabled"))
+            .map(|v| s(v, "name")).filter(|n| !n.is_empty()).collect()
+    }
+    fn bin_qty_wh(&self, code: &str, wh: &str) -> f64 {
+        compute_bins(&self.data.raw).iter()
+            .filter(|((c, w, _), _)| c == code && w == wh)
+            .map(|(_, (q, _, _))| *q).sum()
+    }
+    fn ensure_notice_selection(&mut self) {
+        let notices = rows_of(&self.data.raw, "notices");
+        if !notices.iter().any(|n| s(n, "id") == self.notice_sel) {
+            self.notice_sel = notices.last().map(|n| s(n, "id")).unwrap_or_default();
+        }
+    }
+    fn open_notice_new(&mut self) {
+        if !self.wo_perm_ok() { return; }
+        self.notice_form = Some(NoticeFormUi {
+            edit_id: None, id: String::new(), customer: String::new(),
+            order_no: String::new(), salesman: String::new(), date: today_str(),
+            maker: String::new(), auditor: String::new(), spare_note: String::new(),
+            payment: Vec::new(), shipping: "快递".into(), freight: "我司承担".into(),
+            lines: vec![NoticeLineUi { qty: String::new(), due_date: today_str(),
+                ..Default::default() }],
+            error: String::new(),
+        });
+        self.focus_field = Field::NoticeHead(1);
+        self.marked_range = None;
+    }
+    fn open_notice_edit(&mut self, id: &str) {
+        if !self.wo_perm_ok() { return; }
+        let Some(n) = find_in(&self.data.raw, "notices", "id", id).cloned() else { return };
+        let mut lines: Vec<NoticeLineUi> = notice_lines_of(&n).iter().map(|ln| {
+            let code = s(ln, "item_code");
+            let it = self.item_of(&code);
+            let wo_id = s(ln, "work_order_id");
+            NoticeLineUi {
+                code_q: code.clone(),
+                name_q: it.as_ref().map(|v| s(v, "name")).unwrap_or_default(),
+                item_code: code,
+                item_name: it.as_ref().map(|v| s(v, "name")).unwrap_or_default(),
+                uom: s(ln, "uom"),
+                spec_desc: s(ln, "spec_desc"),
+                gel_spec: s(ln, "gel_spec"),
+                substrate: s(ln, "substrate"),
+                qty: fmt_full(fnum(ln, "qty")),
+                due_date: s(ln, "due_date"),
+                remark: s(ln, "remark"),
+                locked_wo: if !wo_id.is_empty()
+                    && find_in(&self.data.raw, "work_orders", "id", &wo_id).is_some() {
+                    wo_id
+                } else { String::new() },
+            }
+        }).collect();
+        if lines.is_empty() {
+            lines.push(NoticeLineUi::default());
+        }
+        self.notice_form = Some(NoticeFormUi {
+            edit_id: Some(id.into()), id: id.into(),
+            customer: s(&n, "customer"), order_no: s(&n, "order_no"),
+            salesman: s(&n, "salesman"), date: s(&n, "date"),
+            maker: s(&n, "maker"), auditor: s(&n, "auditor"),
+            spare_note: s(&n, "spare_note"),
+            payment: n.get("payment").and_then(|x| x.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(|v| v.to_string()))
+                    .filter(|v| !v.is_empty()).collect())
+                .unwrap_or_default(),
+            shipping: if s(&n, "shipping").is_empty() { "快递".into() } else { s(&n, "shipping") },
+            freight: if s(&n, "freight").is_empty() { "我司承担".into() } else { s(&n, "freight") },
+            lines, error: String::new(),
+        });
+        self.focus_field = Field::NoticeHead(1);
+        self.marked_range = None;
+    }
+    /// 选客户带出：联系人/电话/地址显示，默认业务员（空时）/付款/发货/运费（Go noticeForm）。
+    fn apply_customer_defaults(&mut self, name: &str) {
+        let cust = rows_of(&self.data.raw, "customers").iter()
+            .find(|v| s(v, "name") == name && !fbool(v, "disabled")).cloned();
+        if let (Some(c), Some(f)) = (cust, &mut self.notice_form) {
+            if f.salesman.trim().is_empty() && !s(&c, "salesman").is_empty() {
+                f.salesman = s(&c, "salesman");
+            }
+            if !s(&c, "shipping").is_empty() {
+                f.shipping = s(&c, "shipping");
+            }
+            if !s(&c, "freight").is_empty() {
+                f.freight = s(&c, "freight");
+            }
+            if let Some(pay) = c.get("payment").and_then(|x| x.as_array()) {
+                let pay: Vec<String> = pay.iter()
+                    .filter_map(|x| x.as_str().map(|v| v.to_string()))
+                    .filter(|v| !v.is_empty()).collect();
+                if !pay.is_empty() {
+                    f.payment = pay;
+                }
+            }
+        }
+    }
+    fn submit_notice_form(&mut self) {
+        let Some(form) = self.notice_form.clone() else { return };
+        let mut lines: Vec<NoticeLineInput> = Vec::new();
+        for (i, l) in form.lines.iter().enumerate() {
+            let code = if !l.item_code.is_empty() {
+                l.item_code.clone()
+            } else {
+                l.code_q.trim().to_string()
+            };
+            if code.is_empty() {
+                if let Some(f) = &mut self.notice_form {
+                    f.error = format!("第{}行请先点选产品（编码或名称搜索）", i + 1);
+                }
+                return;
+            }
+            let Some(qty) = parse_qty(&l.qty) else {
+                if let Some(f) = &mut self.notice_form {
+                    f.error = format!("第{}行订单数量请输入数字", i + 1);
+                }
+                return;
+            };
+            lines.push(NoticeLineInput {
+                item_code: code, spec_desc: l.spec_desc.clone(),
+                gel_spec: l.gel_spec.clone(), substrate: l.substrate.clone(),
+                qty, uom: l.uom.clone(), due_date: l.due_date.clone(),
+                remark: l.remark.clone(),
+            });
+        }
+        let input = NoticeInput {
+            id: form.id.clone(), customer: form.customer.clone(),
+            order_no: form.order_no.clone(), salesman: form.salesman.clone(),
+            date: form.date.clone(), lines, spare_note: form.spare_note.clone(),
+            payment: form.payment.clone(), shipping: form.shipping.clone(),
+            freight: form.freight.clone(), auditor: form.auditor.clone(),
+            maker: form.maker.clone(),
+        };
+        let mut raw = self.data.raw.clone();
+        let mut counters = self.data.counters.clone();
+        match save_notice(&mut raw, &mut counters, form.edit_id.as_deref(), &input) {
+            Err(e) => {
+                if let Some(f) = &mut self.notice_form { f.error = e; }
+            }
+            Ok(id) => match self.persist(raw, counters) {
+                Ok(()) => {
+                    self.notice_form = None;
+                    self.focus_field = Field::Search;
+                    self.notice_sel = id.clone();
+                    self.notice_confirm_delete = false;
+                    self.notice = format!("生产通知单 {id} 已保存");
+                }
+                Err(e) if e == "EXTERNAL_CHANGED" => {
+                    self.notice_form = None;
+                    self.focus_field = Field::Search;
+                }
+                Err(e) => {
+                    if let Some(f) = &mut self.notice_form { f.error = e; }
+                }
+            },
+        }
+    }
+    fn delete_notice_action(&mut self, id: &str) {
+        if !self.wo_perm_ok() { return; }
+        let mut raw = self.data.raw.clone();
+        let counters = self.data.counters.clone();
+        match delete_notice(&mut raw, id) {
+            Err(e) => { self.notice = e; self.notice_confirm_delete = false; }
+            Ok(()) => match self.persist(raw, counters) {
+                Ok(()) => {
+                    self.notice_confirm_delete = false;
+                    self.notice_sel.clear();
+                    self.ensure_notice_selection();
+                    self.notice = format!("生产通知单 {id} 已删除");
+                }
+                Err(e) if e == "EXTERNAL_CHANGED" => { self.notice_confirm_delete = false; }
+                Err(e) => { self.notice = e; self.notice_confirm_delete = false; }
+            },
+        }
+    }
+    /// 打开生成工单：only_idx=Some 时只生成该行，None=全部未生成行；每行可选
+    /// 默认 BOM / 指定版本 / 不引用 BOM，需求直接子件或多级展开，标准领料或直接消耗。
+    fn open_generate(&mut self, notice_id: &str, only_idx: Option<usize>) {
+        if !self.wo_perm_ok() { return; }
+        let Some(n) = find_in(&self.data.raw, "notices", "id", notice_id).cloned() else { return };
+        let whs = self.usable_warehouses();
+        let pick = |want: &str| if whs.iter().any(|w| w == want) {
+            want.to_string()
+        } else {
+            whs.first().cloned().unwrap_or_default()
+        };
+        let mut lines: Vec<GenLineUi> = Vec::new();
+        for (i, ln) in notice_lines_of(&n).iter().enumerate() {
+            if only_idx.map(|x| x != i).unwrap_or(false) {
+                continue;
+            }
+            let wo_id = s(ln, "work_order_id");
+            if !wo_id.is_empty()
+                && find_in(&self.data.raw, "work_orders", "id", &wo_id).is_some() {
+                continue;
+            }
+            let code = s(ln, "item_code");
+            let mut bom_options = vec![String::new(), "NONE".to_string()];
+            for b in rows_of(&self.data.raw, "boms") {
+                if s(b, "item_code") == code && fbool(b, "is_active") {
+                    bom_options.push(s(b, "id"));
+                }
+            }
+            lines.push(GenLineUi {
+                idx: i, item_code: code.clone(),
+                item_name: self.item_of(&code).map(|v| s(&v, "name")).unwrap_or_default(),
+                qty: fnum(ln, "qty"), uom: s(ln, "uom"),
+                bom_choice: String::new(), bom_options,
+            });
+        }
+        if lines.is_empty() {
+            self.notice = "没有可生成工单的行（都已生成过）".into();
+            return;
+        }
+        self.gen_form = Some(GenFormUi {
+            notice_id: notice_id.into(), lines,
+            source_warehouse: pick("原材料仓"), wip_warehouse: pick("在制仓"),
+            fg_warehouse: pick("成品仓"), explode: false, skip_transfer: false,
+            error: String::new(),
+        });
+    }
+    fn submit_generate(&mut self) {
+        let Some(form) = self.gen_form.clone() else { return };
+        let choices: Vec<(usize, String)> = form.lines.iter()
+            .map(|l| (l.idx, l.bom_choice.clone())).collect();
+        let mut raw = self.data.raw.clone();
+        let mut counters = self.data.counters.clone();
+        match generate_notice_wos(&mut raw, &mut counters, &form.notice_id, &choices,
+            &form.source_warehouse, &form.wip_warehouse, &form.fg_warehouse,
+            form.explode, form.skip_transfer) {
+            Err(e) => {
+                if let Some(f) = &mut self.gen_form { f.error = e; }
+            }
+            Ok(created) => match self.persist(raw, counters) {
+                Ok(()) => {
+                    self.gen_form = None;
+                    self.notice_sel = form.notice_id.clone();
+                    self.notice = format!("已生成工单 {}（{} 张），点「详情/领料/完工」执行",
+                        created.join("、"), created.len());
+                }
+                Err(e) if e == "EXTERNAL_CHANGED" => { self.gen_form = None; }
+                Err(e) => {
+                    if let Some(f) = &mut self.gen_form { f.error = e; }
+                }
+            },
+        }
+    }
+    fn open_wo_detail(&mut self, wo_id: &str) {
+        self.wo_detail = Some(wo_id.into());
+        self.wo_transfer = None;
+        self.wo_finish = None;
+        self.wo_confirm.clear();
+        self.wo_error.clear();
+        let src = find_in(&self.data.raw, "work_orders", "id", wo_id)
+            .map(|w| s(w, "source_warehouse")).unwrap_or_default();
+        self.wo_add = Some(WoAddUi { qty: "1".into(), source_warehouse: src,
+            ..Default::default() });
+    }
+    fn wo_action_persist(&mut self, raw: HashMap<String, Vec<Value>>,
+                         counters: serde_json::Map<String, Value>,
+                         ok_msg: String) {
+        match self.persist(raw, counters) {
+            Ok(()) => {
+                self.wo_transfer = None;
+                self.wo_finish = None;
+                self.wo_confirm.clear();
+                self.wo_error.clear();
+                self.notice = ok_msg;
+                // 工单已删除时关闭详情
+                if let Some(id) = self.wo_detail.clone() {
+                    if find_in(&self.data.raw, "work_orders", "id", &id).is_none() {
+                        self.wo_detail = None;
+                    } else {
+                        let src = find_in(&self.data.raw, "work_orders", "id", &id)
+                            .map(|w| s(w, "source_warehouse")).unwrap_or_default();
+                        self.wo_add = Some(WoAddUi { qty: "1".into(),
+                            source_warehouse: src, ..Default::default() });
+                    }
+                }
+            }
+            Err(e) if e == "EXTERNAL_CHANGED" => {
+                self.wo_transfer = None;
+                self.wo_finish = None;
+                self.wo_confirm.clear();
+            }
+            Err(e) => { self.wo_error = e; self.wo_confirm.clear(); }
+        }
+    }
+    fn submit_wo_add(&mut self) {
+        let Some(wo_id) = self.wo_detail.clone() else { return };
+        let Some(add) = self.wo_add.clone() else { return };
+        let code = if !add.item_code.is_empty() {
+            add.item_code.clone()
+        } else {
+            add.code_q.trim().to_string()
+        };
+        if code.is_empty() {
+            self.wo_error = "先点选要添加的物料（编码或名称搜索）".into();
+            return;
+        }
+        let Some(qty) = parse_qty(&add.qty) else {
+            self.wo_error = "需求数量请输入数字".into();
+            return;
+        };
+        let mut raw = self.data.raw.clone();
+        let counters = self.data.counters.clone();
+        match add_wo_item(&mut raw, &wo_id, &code, qty, &add.source_warehouse) {
+            Err(e) => self.wo_error = e,
+            Ok(()) => self.wo_action_persist(raw, counters,
+                format!("需求物料 {code} 已添加")),
+        }
+    }
+    fn submit_wo_transfer(&mut self) {
+        let Some(wo_id) = self.wo_detail.clone() else { return };
+        let Some(qtys) = self.wo_transfer.clone() else { return };
+        let lines: Vec<(usize, f64)> = qtys.iter().enumerate()
+            .map(|(i, q)| (i, parse_qty(q).unwrap_or(0.0))).collect();
+        let mut raw = self.data.raw.clone();
+        let mut counters = self.data.counters.clone();
+        match transfer_material(&mut raw, &mut counters, &wo_id, &lines) {
+            Err(e) => self.wo_error = e,
+            Ok(se_id) => self.wo_action_persist(raw, counters, if se_id.is_empty() {
+                "领料完成（物料已在在制仓，无台账移动）".into()
+            } else {
+                format!("领料完成，单据 {se_id} 已生成台账（源仓→在制仓）")
+            }),
+        }
+    }
+    fn submit_wo_finish(&mut self) {
+        let Some(wo_id) = self.wo_detail.clone() else { return };
+        let Some((qty_s, batch, expiry)) = self.wo_finish.clone() else { return };
+        let Some(qty) = parse_qty(&qty_s) else {
+            self.wo_error = "完工数量请输入数字".into();
+            return;
+        };
+        let mut raw = self.data.raw.clone();
+        let mut counters = self.data.counters.clone();
+        match finish_work_order(&mut raw, &mut counters, &wo_id, qty,
+            batch.trim(), expiry.trim()) {
+            Err(e) => self.wo_error = e,
+            Ok(se_id) => self.wo_action_persist(raw, counters,
+                format!("完工入库完成，单据 {se_id} 已生成台账（成品入成品仓）")),
+        }
+    }
+    fn wo_cancel_close_delete(&mut self, action: &str) {
+        let Some(wo_id) = self.wo_detail.clone() else { return };
+        if !self.wo_perm_ok() { return; }
+        let mut raw = self.data.raw.clone();
+        let mut counters = self.data.counters.clone();
+        let result = match action {
+            "cancel" => cancel_work_order(&mut raw, &mut counters, &wo_id)
+                .map(|_| format!("工单 {wo_id} 已取消，已领未耗物料已退回源仓")),
+            "close" => close_work_order(&mut raw, &mut counters, &wo_id)
+                .map(|_| format!("工单 {wo_id} 已关闭，在制仓余料已退回源仓")),
+            _ => delete_work_order(&mut raw, &wo_id)
+                .map(|_| format!("工单 {wo_id} 已删除")),
+        };
+        match result {
+            Err(e) => { self.wo_error = e; self.wo_confirm.clear(); }
+            Ok(msg) => self.wo_action_persist(raw, counters, msg),
+        }
+    }
+    /// 点选循环按钮（仓库/人员/选项）：点一下切下一个，同 BOM 表单口径。
+    fn cycle_btn(&self, id: String, label: String, w: f32) -> gpui::Stateful<gpui::Div> {
+        div().id(SharedString::from(id)).w(px(w)).flex_none().h(px(32.)).px_2()
+            .flex().items_center().rounded_md().border_1()
+            .border_color(rgb(0xd4dce6)).bg(rgb(0xf7fafc)).text_sm().cursor_pointer()
+            .child(div().whitespace_nowrap().overflow_hidden().text_ellipsis()
+                .child(format!("{label} ▾")))
+    }
+}
+
+impl Erp {
+    /// 审核/制表签名调用：人员 signature 图片（SVG/PNG data URI）优先，无图显示姓名。
+    fn signature_el(&self, name: &str) -> gpui::AnyElement {
+        let sig = rows_of(&self.data.raw, "people").iter()
+            .find(|p| s(p, "name") == name)
+            .map(|p| s(p, "signature")).unwrap_or_default();
+        match decode_signature(&sig) {
+            Some((format, bytes)) => div().flex().items_center()
+                .child(gpui::img(std::sync::Arc::new(
+                    gpui::Image::from_bytes(format, bytes)))
+                    .h(px(34.)).max_w(px(150.)))
+                .into_any_element(),
+            None => div().child(name.to_string()).into_any_element(),
+        }
+    }
+    /// 生产通知单纸面 SZQD-F-069（Go noticePaperHTML）：除抬头标题 22 号（29px）外
+    /// 其他文字全 10 号（13.33px，仅限通知单）；部门确认固定格式两行不填写打印签名；
+    /// 审核/制表签名调用；页脚公司 + 表单编号。列/信息栏/显隐照模板。
+    fn render_notice_paper(&self, n: &Value) -> gpui::AnyElement {
+        let tpl = rows_of(&self.data.raw, "templates").iter()
+            .find(|t| s(t, "kind") == "notice").cloned();
+        let tget = |k: &str, dflt: &str| tpl.as_ref().map(|t| s(t, k))
+            .filter(|v| !v.is_empty()).unwrap_or_else(|| dflt.into());
+        let tshow = |k: &str| tpl.as_ref().map(|t| t.get(k)
+            .and_then(|x| x.as_bool()).unwrap_or(true)).unwrap_or(true);
+        let title = tget("title", "生产通知单");
+        let form_no = tget("form_no", "SZQD-F-069");
+        let company = tget("company",
+            "东莞市荃鼎医疗用品有限公司 Dongguan Quanding Medical Supplies Co.,Ltd");
+        let row_h = tpl.as_ref().map(|t| fnum(t, "row_height"))
+            .filter(|h| *h > 0.0).unwrap_or(65.0) as f32;
+        let mut cols: Vec<(String, String, f32)> = tpl.as_ref()
+            .and_then(|t| t.get("cols").and_then(|c| c.as_array()).cloned())
+            .map(|arr| arr.iter().map(|c| (
+                s(c, "header"), s(c, "field"), (fnum(c, "width") * 9.8) as f32)).collect())
+            .unwrap_or_default();
+        if cols.is_empty() {
+            cols = vec![
+                ("序号".into(), "no".into(), 42.), ("产品编号".into(), "item_code".into(), 134.),
+                ("产品名称".into(), "item_name".into(), 126.),
+                ("带扣/带线/其他规格描述".into(), "spec_desc".into(), 230.),
+                ("凝胶规格".into(), "gel_spec".into(), 75.),
+                ("基材规格&颜色".into(), "substrate".into(), 79.),
+                ("订单数量".into(), "qty_uom".into(), 69.),
+                ("订单交期".into(), "due_date".into(), 88.),
+                ("备注".into(), "remark".into(), 137.),
+            ];
+        }
+        let infos: Vec<(String, String)> = tpl.as_ref()
+            .and_then(|t| t.get("infos").and_then(|c| c.as_array()).cloned())
+            .map(|arr| arr.iter().map(|c| (s(c, "label"), s(c, "field"))).collect())
+            .filter(|v: &Vec<(String, String)>| !v.is_empty())
+            .unwrap_or_else(|| vec![
+                ("客户名称".into(), "customer".into()),
+                ("订单/合同号".into(), "order_no".into()),
+                ("业务员".into(), "salesman".into()),
+                ("日期".into(), "date".into()),
+            ]);
+        let dot = |d: &str| d.replace('-', ".");
+        let info_val = |field: &str| -> String {
+            match field {
+                "date" => dot(&s(n, "date")),
+                "customer_contact" | "customer_phone" | "customer_address" => {
+                    let key = &field["customer_".len()..];
+                    rows_of(&self.data.raw, "customers").iter()
+                        .find(|c| s(c, "name") == s(n, "customer"))
+                        .map(|c| s(c, key)).unwrap_or_default()
+                }
+                _ => s(n, field),
+            }
+        };
+        let fs = px(13.33); // 10 号字
+        let cell = |text: String, w: f32, center: bool, h: f32| {
+            let mut d = div().w(px(w)).flex_none().h(px(h)).px_2().py_1()
+                .flex().items_center().border_r_1().border_color(rgb(0x333333))
+                .whitespace_normal().overflow_hidden();
+            if center {
+                d = d.justify_center().text_center();
+            }
+            d.child(text)
+        };
+        let total_w: f32 = cols.iter().map(|c| c.2).sum();
+        let mut paper = div().w(px(total_w + 48.)).bg(rgb(0xffffff)).shadow_md()
+            .px_6().py_5().flex().flex_col().text_color(rgb(0x111111))
+            .text_size(fs)
+            .child(div().flex().justify_center()
+                .child(div().text_size(px(29.)).font_weight(gpui::FontWeight::BOLD)
+                    .child(title)))
+            .child(div().flex().flex_wrap().gap_x_6().gap_y_1().py_2()
+                .children(infos.iter().map(|(label, field)| {
+                    div().child(format!("{label}：{}", info_val(field)))
+                })));
+        // 表头
+        let mut head = div().flex().border_1().border_color(rgb(0x333333));
+        for (label, _, w) in &cols {
+            head = head.child(cell(label.clone(), *w, true, 42.));
+        }
+        paper = paper.child(head);
+        for (i, ln) in notice_lines_of(n).iter().enumerate() {
+            let it = self.item_of(&s(ln, "item_code"));
+            let mut row = div().flex().border_l_1().border_r_1().border_b_1()
+                .border_color(rgb(0x333333));
+            for (_, field, w) in &cols {
+                let (text, center) = match field.as_str() {
+                    "no" => (format!("{}", i + 1), true),
+                    "item_code" => (s(ln, "item_code"), true),
+                    "item_name" => (it.as_ref().map(|v| s(v, "name")).unwrap_or_default(), false),
+                    "spec_desc" => (s(ln, "spec_desc"), false),
+                    "gel_spec" => (s(ln, "gel_spec"), true),
+                    "substrate" => (s(ln, "substrate"), true),
+                    "qty" => (fmt_qty(fnum(ln, "qty")), true),
+                    "uom" => (s(ln, "uom"), true),
+                    "qty_uom" => (format!("{}{}", fmt_qty(fnum(ln, "qty")), s(ln, "uom")), true),
+                    "due_date" => (dot(&s(ln, "due_date")), true),
+                    "remark" => (s(ln, "remark"), false),
+                    "item_spec" => (it.as_ref().map(|v| s(v, "spec")).unwrap_or_default(), false),
+                    "item_group" => (it.as_ref().map(|v| s(v, "group")).unwrap_or_default(), true),
+                    "item_category" => (it.as_ref().map(|v| s(v, "category")).unwrap_or_default(), true),
+                    "item_uom" => (it.as_ref().map(|v| s(v, "uom")).unwrap_or_default(), true),
+                    _ => (String::new(), true),
+                };
+                row = row.child(cell(text, *w, center, row_h));
+            }
+            paper = paper.child(row);
+        }
+        if tshow("show_spare") {
+            let w3: f32 = cols.iter().take(3).map(|c| c.2).sum();
+            let rest: f32 = cols.iter().skip(3).map(|c| c.2).sum();
+            paper = paper.child(div().flex().border_l_1().border_r_1().border_b_1()
+                .border_color(rgb(0x333333))
+                .child(cell("备品说明：".into(), w3, false, 30.))
+                .child(cell(if s(n, "spare_note").is_empty() {
+                    "/".into()
+                } else {
+                    s(n, "spare_note")
+                }, rest, false, 30.)));
+        }
+        // 文件确认部门：固定格式（技术/生产/采购/品质/财务 + 日期两行），不填写、打印签名
+        let depts = ["技术部", "生产部", "采购部", "品质部", "财务部"];
+        let label_w: f32 = cols.iter().take(2).map(|c| c.2).sum();
+        let dept_w = (total_w - label_w) / 5.0;
+        let mut confirm1 = div().flex().border_l_1().border_r_1().border_b_1()
+            .border_color(rgb(0x333333))
+            .child(cell("文件确认部门：".into(), label_w, true, 60.));
+        let mut confirm2 = div().flex().border_l_1().border_r_1().border_b_1()
+            .border_color(rgb(0x333333))
+            .child(cell(String::new(), label_w, true, 30.));
+        // 第一行部门名占上半、日期行在下：用两行拼（左标签跨两行视觉合并）
+        for d in depts {
+            confirm1 = confirm1.child(cell(format!("{d}："), dept_w, false, 60.));
+            confirm2 = confirm2.child(cell("日期：".into(), dept_w, false, 30.));
+        }
+        paper = paper.child(confirm1).child(confirm2);
+        let check_line = |label: &str, opts: &[&str], sel: &[String]| {
+            let text = opts.iter()
+                .map(|o| format!("{} {o}", if sel.iter().any(|x| x == o) { "☑" } else { "□" }))
+                .collect::<Vec<_>>().join("    ");
+            div().py_1().child(format!("{label}：  {text}"))
+        };
+        if tshow("show_payment") {
+            let payment: Vec<String> = n.get("payment").and_then(|x| x.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(|v| v.to_string())).collect())
+                .unwrap_or_default();
+            paper = paper.child(check_line("付款方式", &PAY_OPTS, &payment));
+        }
+        if tshow("show_shipping") {
+            paper = paper.child(check_line("发货方式",
+                &["国际货代", "快递", "物流"], &[s(n, "shipping")]));
+        }
+        if tshow("show_freight") {
+            paper = paper.child(check_line("运费支付",
+                &["客户已预付", "到付", "我司承担"], &[s(n, "freight")]));
+        }
+        if tshow("show_sign") {
+            paper = paper.child(div().flex().gap_24().px_16().pt_3().items_center()
+                .child(div().flex().items_center().gap_1().child("审核：")
+                    .child(self.signature_el(&s(n, "auditor"))))
+                .child(div().flex().items_center().gap_1().child("制表：")
+                    .child(self.signature_el(&s(n, "maker")))));
+        }
+        paper = paper.child(div().flex().justify_between().pt_6()
+            .child(div().child(company))
+            .child(div().child(format!("表单编号：{form_no}"))));
+        paper.into_any_element()
+    }
+
+    /// 生产通知单页上下两栏：上清单、下纸面 + 生产执行（工单）+ 全部工单。
+    fn render_notices(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        self.ensure_notice_selection();
+        let q = self.search.trim().to_lowercase();
+        let mut notices: Vec<Value> = rows_of(&self.data.raw, "notices").to_vec();
+        notices.reverse();
+        let total_count = notices.len();
+        let rows: Vec<Value> = notices.iter().filter(|n| {
+            if q.is_empty() {
+                return true;
+            }
+            let mut hay = format!("{} {} {} {}",
+                s(n, "id"), s(n, "customer"), s(n, "order_no"), s(n, "salesman"));
+            for ln in notice_lines_of(n) {
+                hay.push_str(&format!(" {} {}",
+                    s(&ln, "item_code"),
+                    self.item_of(&s(&ln, "item_code")).map(|v| s(&v, "name"))
+                        .unwrap_or_default()));
+            }
+            hay.to_lowercase().contains(&q)
+        }).cloned().collect();
+        let sel = self.notice_sel.clone();
+        let current = notices.iter().find(|n| s(n, "id") == sel).cloned();
+        let allowed = self.has_perm("workorders");
+        let btn_bg = if allowed { 0x2563eb } else { 0xb9c6d8 };
+        let mut root = div().flex().flex_col().gap_3().size_full()
+            .child(div().flex().items_center().gap_3()
+                .child(div().text_xl().font_weight(gpui::FontWeight::BOLD)
+                    .child("生产通知单"))
+                .child(div().text_sm().text_color(rgb(0x5b6b7f)).child(format!(
+                    "{total_count} 张 · 上栏清单点行看下栏纸面（SZQD-F-069）；生成工单后领料/完工走库存台账")))
+                .child(self.bom_btn("notice-new".into(), "＋ 新建生产通知单".into(),
+                    btn_bg, 0xffffff)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_notice_new();
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                    }))));
+        if !self.notice.is_empty() {
+            root = root.child(div().text_sm().text_color(rgb(0x166534))
+                .child(self.notice.clone()));
+        }
+        root = root.child(self.input_box(Field::Search, "搜索",
+            &self.search.clone(), "搜索单号 / 客户 / 订单号 / 产品", cx));
+        // 上栏清单
+        let cols: Vec<(&str, f32)> = vec![
+            ("#", 44.), ("通知单号", 180.), ("客户名称", 180.), ("订单/合同号", 180.),
+            ("业务员", 90.), ("日期", 100.), ("产品行", 70.), ("总数量", 90.),
+            ("状态", 80.),
+        ];
+        let cell = |text: String, w: f32| div().w(px(w)).flex_none().pr_2()
+            .whitespace_nowrap().overflow_hidden().text_ellipsis().child(text);
+        let rows_data: Vec<Vec<String>> = rows.iter().enumerate().map(|(i, n)| {
+            let lines = notice_lines_of(n);
+            vec![
+                format!("{}", i + 1), s(n, "id"), s(n, "customer"),
+                if s(n, "order_no").is_empty() { "—".into() } else { s(n, "order_no") },
+                if s(n, "salesman").is_empty() { "—".into() } else { s(n, "salesman") },
+                s(n, "date"), format!("{}", lines.len()),
+                fmt_qty(lines.iter().map(|l| fnum(l, "qty")).sum()),
+                notice_status(&self.data.raw, n).to_string(),
+            ]
+        }).collect();
+        let ids: Vec<String> = rows.iter().map(|n| s(n, "id")).collect();
+        let rows_rc = Rc::new(rows_data);
+        let ids_rc = Rc::new(ids);
+        let total = rows_rc.len();
+        let entity: Entity<Self> = cx.entity();
+        root = root.child(
+            div().flex().flex_col().rounded_lg().bg(rgb(0xffffff)).border_1()
+                .border_color(rgb(0xe2e8f2)).p_3().gap_2()
+                .child(div().flex().px_3().py_2().rounded_md().bg(rgb(0xe8eef7))
+                    .text_sm().font_weight(gpui::FontWeight::BOLD).overflow_hidden()
+                    .children(cols.iter().map(|(name, w)| cell(name.to_string(), *w))))
+                .child(uniform_list("notice-list", total, move |range, _window, _cx| {
+                    range.map(|r| {
+                        let row = &rows_rc[r];
+                        let id = ids_rc[r].clone();
+                        let entity = entity.clone();
+                        div().id(SharedString::from(format!("notice-row-{r}")))
+                            .flex().items_center().px_3().h(px(32.)).overflow_hidden()
+                            .border_b_1().border_color(rgb(0xeef2f7)).cursor_pointer()
+                            .bg(if id == sel { rgb(0xeaf2fc) }
+                                else if r % 2 == 0 { rgb(0xffffff) } else { rgb(0xf7fafc) })
+                            .text_sm()
+                            .on_click(move |_, window, cx| {
+                                let id = id.clone();
+                                entity.update(cx, |this, cx| {
+                                    this.notice_sel = id;
+                                    this.notice_confirm_delete = false;
+                                    cx.notify();
+                                });
+                                window.refresh();
+                            })
+                            .children(row.iter().zip(cols.iter())
+                                .map(|(text, (_, w))| cell(text.clone(), *w)))
+                    }).collect()
+                }).h(px(150.))));
+        // 下栏：工具条 + 纸面 + 执行
+        match current {
+            None => {
+                root = root.child(div().rounded_lg().bg(rgb(0xffffff)).border_1()
+                    .border_color(rgb(0xe2e8f2)).p_6().flex().justify_center()
+                    .child(div().text_color(rgb(0x5b6b7f))
+                        .child("暂无生产通知单，点「新建生产通知单」")));
+            }
+            Some(n) => {
+                let id = s(&n, "id");
+                let lines = notice_lines_of(&n);
+                let has_wo = lines.iter().any(|ln| {
+                    let wo_id = s(ln, "work_order_id");
+                    !wo_id.is_empty()
+                        && find_in(&self.data.raw, "work_orders", "id", &wo_id)
+                            .map(|w| s(w, "status") != "Cancelled").unwrap_or(false)
+                });
+                let can_gen = lines.iter().any(|ln| {
+                    let wo_id = s(ln, "work_order_id");
+                    wo_id.is_empty()
+                        || find_in(&self.data.raw, "work_orders", "id", &wo_id).is_none()
+                });
+                let mut bar = div().flex().items_center().gap_2().flex_wrap()
+                    .child(div().font_weight(gpui::FontWeight::BOLD).child(s(&n, "customer")))
+                    .child(div().text_sm().text_color(rgb(0x5b6b7f)).child(format!(
+                        "{id} · {} 行产品 · {}", lines.len(),
+                        notice_status(&self.data.raw, &n))));
+                let id_edit = id.clone();
+                bar = bar.child(self.bom_btn("notice-edit".into(), "修改".into(), btn_bg, 0xffffff)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_notice_edit(&id_edit);
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                    })));
+                if can_gen {
+                    let id_gen = id.clone();
+                    bar = bar.child(self.bom_btn("notice-generate".into(),
+                        "生成工单".into(), 0x0f766e, 0xffffff)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_generate(&id_gen, None);
+                            cx.notify();
+                        })));
+                }
+                if !has_wo {
+                    if self.notice_confirm_delete {
+                        let id_del = id.clone();
+                        bar = bar
+                            .child(div().text_sm().text_color(rgb(0xb91c1c))
+                                .child(format!("确认删除通知单 {id}？")))
+                            .child(self.bom_btn("notice-delete-yes".into(),
+                                "确认删除".into(), 0xdc2626, 0xffffff)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.delete_notice_action(&id_del);
+                                    cx.notify();
+                                })))
+                            .child(self.bom_btn("notice-delete-no".into(),
+                                "取消".into(), 0xe8eef7, 0x17233a)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.notice_confirm_delete = false;
+                                    cx.notify();
+                                })));
+                    } else {
+                        bar = bar.child(self.bom_btn("notice-delete".into(),
+                            "删除".into(), 0xfee2e2, 0xb91c1c)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.wo_perm_ok() {
+                                    this.notice_confirm_delete = true;
+                                }
+                                cx.notify();
+                            })));
+                    }
+                }
+                let mut lower = div().id("notice-lower").flex_1().overflow_y_scroll()
+                    .flex().flex_col().gap_3()
+                    .child(div().id("notice-paper-wrap").bg(rgb(0xe8edf2))
+                        .rounded_lg().p_4().overflow_x_scroll()
+                        .child(self.render_notice_paper(&n)));
+                // 生产执行（工单）
+                let mut exec = div().rounded_lg().bg(rgb(0xffffff)).border_1()
+                    .border_color(rgb(0xe2e8f2)).p_4().flex().flex_col().gap_2()
+                    .child(div().font_weight(gpui::FontWeight::BOLD)
+                        .child("生产执行（工单）"));
+                let ecols: Vec<(&str, f32)> = vec![
+                    ("产品编码", 160.), ("产品名称", 220.), ("订单数量", 110.),
+                    ("工单号", 180.), ("已完工", 90.), ("进度", 70.), ("状态", 90.),
+                ];
+                exec = exec.child(div().flex().px_3().py_2().rounded_md()
+                    .bg(rgb(0xe8eef7)).text_sm().font_weight(gpui::FontWeight::BOLD)
+                    .children(ecols.iter().map(|(name, w)| cell(name.to_string(), *w))));
+                for (i, ln) in lines.iter().enumerate() {
+                    let code = s(ln, "item_code");
+                    let name = self.item_of(&code).map(|v| s(&v, "name")).unwrap_or_default();
+                    let wo_id = s(ln, "work_order_id");
+                    let wo = find_in(&self.data.raw, "work_orders", "id", &wo_id)
+                        .filter(|_| !wo_id.is_empty()).cloned();
+                    let mut row = div().flex().items_center().px_3().py_2()
+                        .border_b_1().border_color(rgb(0xeef2f7)).text_sm()
+                        .child(cell(code.clone(), 160.))
+                        .child(cell(name, 220.))
+                        .child(cell(format!("{} {}", fmt_qty(fnum(ln, "qty")),
+                            s(ln, "uom")), 110.));
+                    match wo {
+                        Some(w) => {
+                            let pct = if fnum(&w, "qty") > EPS {
+                                (fnum(&w, "produced_qty") / fnum(&w, "qty") * 100.0)
+                                    .min(100.0)
+                            } else { 0.0 };
+                            let wid = s(&w, "id");
+                            row = row
+                                .child(cell(wid.clone(), 180.))
+                                .child(cell(fmt_qty(fnum(&w, "produced_qty")), 90.))
+                                .child(cell(format!("{pct:.0}%"), 70.))
+                                .child(cell(status_cn(&s(&w, "status")), 90.))
+                                .child(self.bom_btn(format!("wo-open-{i}"),
+                                    "详情/领料/完工".into(), 0xe8eef7, 0x17233a)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_wo_detail(&wid);
+                                        window.focus(&this.focus, cx);
+                                        cx.notify();
+                                    })));
+                        }
+                        None => {
+                            let has_bom = default_bom(&self.data.raw, &code).is_some();
+                            let id_gen = id.clone();
+                            row = row
+                                .child(cell(if has_bom {
+                                    "未生成工单".into()
+                                } else {
+                                    "未生成工单（未建 BOM，可不引用 BOM 生成）".into()
+                                }, 430.))
+                                .child(self.bom_btn(format!("wo-gen-{i}"),
+                                    "生成工单".into(), 0x0f766e, 0xffffff)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_generate(&id_gen, Some(i));
+                                        cx.notify();
+                                    })));
+                        }
+                    }
+                    exec = exec.child(row);
+                }
+                lower = lower.child(exec);
+                // 全部工单（含非通知单工单，如演示工单）
+                let mut all = div().rounded_lg().bg(rgb(0xffffff)).border_1()
+                    .border_color(rgb(0xe2e8f2)).p_4().flex().flex_col().gap_2()
+                    .child(div().font_weight(gpui::FontWeight::BOLD).child(format!(
+                        "全部工单（{} 张，含非通知单工单）",
+                        rows_of(&self.data.raw, "work_orders").len())));
+                let mut wos: Vec<Value> = rows_of(&self.data.raw, "work_orders").to_vec();
+                wos.reverse();
+                for (i, w) in wos.iter().take(50).enumerate() {
+                    let wid = s(w, "id");
+                    let wid2 = wid.clone();
+                    all = all.child(div().flex().items_center().px_3().py_2()
+                        .border_b_1().border_color(rgb(0xeef2f7)).text_sm()
+                        .child(cell(wid, 180.))
+                        .child(cell(s(w, "production_item"), 160.))
+                        .child(cell(self.item_of(&s(w, "production_item"))
+                            .map(|v| s(&v, "name")).unwrap_or_default(), 220.))
+                        .child(cell(format!("{} / {}",
+                            fmt_qty(fnum(w, "produced_qty")), fmt_qty(fnum(w, "qty"))), 110.))
+                        .child(cell(status_cn(&s(w, "status")), 90.))
+                        .child(cell(s(w, "notice_id"), 170.))
+                        .child(self.bom_btn(format!("wo-all-{i}"),
+                            "详情/领料/完工".into(), 0xe8eef7, 0x17233a)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_wo_detail(&wid2);
+                                window.focus(&this.focus, cx);
+                                cx.notify();
+                            }))));
+                }
+                lower = lower.child(all);
+                root = root.child(div().flex().flex_col().gap_2().flex_1()
+                    .overflow_hidden().child(bar).child(lower));
+            }
+        }
+        root.into_any_element()
+    }
+}
+
+impl Erp {
+    fn render_notice_form(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let Some(form) = self.notice_form.clone() else { return div().into_any_element() };
+        let customers: Vec<String> = rows_of(&self.data.raw, "customers").iter()
+            .filter(|v| !fbool(v, "disabled")).map(|v| s(v, "name")).collect();
+        let people = self.people_names();
+        let cust_info = rows_of(&self.data.raw, "customers").iter()
+            .find(|v| s(v, "name") == form.customer.trim()).cloned();
+        let mut panel = div()
+            .w(px(1140.)).max_h(px(780.)).p_5().rounded_lg().bg(rgb(0xffffff)).shadow_lg()
+            .flex().flex_col().gap_3().overflow_hidden()
+            .child(div().text_lg().font_weight(gpui::FontWeight::BOLD).child(
+                if form.edit_id.is_some() { "修改生产通知单" } else { "新建生产通知单" }))
+            .child(div().text_sm().text_color(rgb(0x5b6b7f)).child(
+                "能选就不打字：客户/业务员/制表/审核输入片段点选或点 ▾ 循环，选客户带出联系人/默认业务员/付款/发货/运费；产品编码/名称分两栏搜索；单号留空自动生成 QDW+日期+序号，订单号留空等于通知单号；已生成工单的行产品/数量锁定。"));
+        // 表头两行
+        let head_label = |t: &str| div().w(px(64.)).flex_none().text_sm()
+            .text_color(rgb(0x5b6b7f)).child(t.to_string());
+        let mut head1 = div().flex().gap_2().items_center()
+            .child(head_label("单号"))
+            .child(if form.edit_id.is_some() {
+                div().w(px(190.)).flex_none().h(px(32.)).px_2().flex().items_center()
+                    .rounded_md().bg(rgb(0xf1f5f9)).text_sm().child(form.id.clone())
+                    .into_any_element()
+            } else {
+                self.se_input(Field::NoticeHead(0), &form.id, "留空自动生成", 190., cx)
+            })
+            .child(head_label("客户 *"))
+            .child(self.se_input(Field::NoticeHead(1), &form.customer, "输入客户片段点选", 200., cx));
+        let cust_opts = customers.clone();
+        head1 = head1.child(self.cycle_btn("notice-customer-cycle".into(), "客户".into(), 76.)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let mut next = String::new();
+                if let Some(f) = &mut this.notice_form {
+                    if !cust_opts.is_empty() {
+                        let pos = cust_opts.iter().position(|o| o == &f.customer)
+                            .map(|p| (p + 1) % cust_opts.len()).unwrap_or(0);
+                        f.customer = cust_opts[pos].clone();
+                        next = f.customer.clone();
+                    }
+                }
+                if !next.is_empty() {
+                    this.apply_customer_defaults(&next);
+                }
+                cx.notify();
+            })));
+        head1 = head1
+            .child(head_label("订单号"))
+            .child(self.se_input(Field::NoticeHead(2), &form.order_no, "留空=通知单号", 190., cx))
+            .child(head_label("业务员"))
+            .child(self.se_input(Field::NoticeHead(3), &form.salesman, "业务员", 110., cx));
+        let people1 = people.clone();
+        head1 = head1.child(self.cycle_btn("notice-salesman-cycle".into(), "选".into(), 52.)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(f) = &mut this.notice_form {
+                    if !people1.is_empty() {
+                        let pos = people1.iter().position(|o| o == &f.salesman)
+                            .map(|p| (p + 1) % people1.len()).unwrap_or(0);
+                        f.salesman = people1[pos].clone();
+                    }
+                }
+                cx.notify();
+            })));
+        panel = panel.child(head1);
+        if let Some(c) = &cust_info {
+            let info = [("联系人", s(c, "contact")), ("电话", s(c, "phone")),
+                ("地址", s(c, "address"))]
+                .iter().filter(|(_, v)| !v.is_empty())
+                .map(|(k, v)| format!("{k}：{v}")).collect::<Vec<_>>().join(" · ");
+            if !info.is_empty() {
+                panel = panel.child(div().text_sm().text_color(rgb(0x5b6b7f))
+                    .child(format!("客户带出：{info}")));
+            }
+        }
+        // 客户/人员输入片段下拉
+        let head_dropdown = |this: &Self, field: Field, value: &str,
+                             options: &[String], id_prefix: &str,
+                             cx: &mut Context<Self>,
+                             on_pick: fn(&mut Self, String)| -> Option<gpui::AnyElement> {
+            if this.focus_field != field || value.trim().is_empty()
+                || options.iter().any(|o| o == value.trim()) {
+                return None;
+            }
+            let q = value.trim().to_lowercase();
+            let matches: Vec<String> = options.iter()
+                .filter(|o| o.to_lowercase().contains(&q)).take(8).cloned().collect();
+            if matches.is_empty() {
+                return None;
+            }
+            let mut dd = div().ml(px(72.)).w(px(420.)).rounded_md().border_1()
+                .border_color(rgb(0xd4dce6)).bg(rgb(0xffffff)).flex().flex_col().shadow_md();
+            for (j, m) in matches.iter().enumerate() {
+                let m2 = m.clone();
+                dd = dd.child(div()
+                    .id(SharedString::from(format!("{id_prefix}-{j}")))
+                    .px_3().py_2().cursor_pointer().text_sm()
+                    .hover(|d| d.bg(rgb(0xeef4ff))).child(m.clone())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        on_pick(this, m2.clone());
+                        cx.notify();
+                    })));
+            }
+            Some(dd.into_any_element())
+        };
+        if let Some(dd) = head_dropdown(self, Field::NoticeHead(1), &form.customer,
+            &customers, "notice-customer-pick", cx, |this, name| {
+                if let Some(f) = &mut this.notice_form {
+                    f.customer = name.clone();
+                }
+                this.apply_customer_defaults(&name);
+            }) {
+            panel = panel.child(dd);
+        }
+        if let Some(dd) = head_dropdown(self, Field::NoticeHead(3), &form.salesman,
+            &people, "notice-salesman-pick", cx, |this, name| {
+                if let Some(f) = &mut this.notice_form { f.salesman = name; }
+            }) {
+            panel = panel.child(dd);
+        }
+        let mut head2 = div().flex().gap_2().items_center()
+            .child(head_label("日期"))
+            .child(self.se_input(Field::NoticeHead(4), &form.date, "YYYY-MM-DD", 130., cx))
+            .child(head_label("制表"))
+            .child(self.se_input(Field::NoticeHead(5), &form.maker, "制表人", 110., cx));
+        let people2 = people.clone();
+        head2 = head2.child(self.cycle_btn("notice-maker-cycle".into(), "选".into(), 52.)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(f) = &mut this.notice_form {
+                    if !people2.is_empty() {
+                        let pos = people2.iter().position(|o| o == &f.maker)
+                            .map(|p| (p + 1) % people2.len()).unwrap_or(0);
+                        f.maker = people2[pos].clone();
+                    }
+                }
+                cx.notify();
+            })));
+        head2 = head2
+            .child(head_label("审核"))
+            .child(self.se_input(Field::NoticeHead(6), &form.auditor, "审核人", 110., cx));
+        let people3 = people.clone();
+        head2 = head2.child(self.cycle_btn("notice-auditor-cycle".into(), "选".into(), 52.)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(f) = &mut this.notice_form {
+                    if !people3.is_empty() {
+                        let pos = people3.iter().position(|o| o == &f.auditor)
+                            .map(|p| (p + 1) % people3.len()).unwrap_or(0);
+                        f.auditor = people3[pos].clone();
+                    }
+                }
+                cx.notify();
+            })));
+        head2 = head2
+            .child(head_label("备品说明"))
+            .child(self.se_input(Field::NoticeHead(7), &form.spare_note, "无则填 /", 180., cx));
+        panel = panel.child(head2);
+        if let Some(dd) = head_dropdown(self, Field::NoticeHead(5), &form.maker,
+            &people, "notice-maker-pick", cx, |this, name| {
+                if let Some(f) = &mut this.notice_form { f.maker = name; }
+            }) {
+            panel = panel.child(dd);
+        }
+        if let Some(dd) = head_dropdown(self, Field::NoticeHead(6), &form.auditor,
+            &people, "notice-auditor-pick", cx, |this, name| {
+                if let Some(f) = &mut this.notice_form { f.auditor = name; }
+            }) {
+            panel = panel.child(dd);
+        }
+        // 产品行表头
+        panel = panel.child(div().flex().gap_2().text_sm()
+            .font_weight(gpui::FontWeight::BOLD).text_color(rgb(0x5b6b7f))
+            .child(div().w(px(150.)).flex_none().child("产品编码 *"))
+            .child(div().w(px(150.)).flex_none().child("产品名称 *"))
+            .child(div().w(px(130.)).flex_none().child("规格描述"))
+            .child(div().w(px(92.)).flex_none().child("凝胶规格"))
+            .child(div().w(px(92.)).flex_none().child("基材规格&颜色"))
+            .child(div().w(px(70.)).flex_none().child("订单数量"))
+            .child(div().w(px(58.)).flex_none().child("单位"))
+            .child(div().w(px(108.)).flex_none().child("订单交期"))
+            .child(div().w(px(110.)).flex_none().child("备注")));
+        // 历史凝胶/基材（下拉循环）
+        let mut gels = vec!["低电阻凝胶".to_string(), "导电凝胶".into(), "水凝胶".into()];
+        let mut subs = vec!["白色泡棉".to_string(), "无纺布".into(), "PE膜".into(), "铝箔".into()];
+        for n in rows_of(&self.data.raw, "notices") {
+            for ln in notice_lines_of(n) {
+                for (list, v) in [(&mut gels, s(&ln, "gel_spec")), (&mut subs, s(&ln, "substrate"))] {
+                    if !v.is_empty() && !list.contains(&v) {
+                        list.push(v);
+                    }
+                }
+            }
+        }
+        let mut lines_div = div().id("notice-lines").flex().flex_col().gap_2()
+            .max_h(px(300.)).overflow_y_scroll();
+        for (i, l) in form.lines.iter().enumerate() {
+            let locked = !l.locked_wo.is_empty();
+            let grey = |text: String, w: f32| div().w(px(w)).flex_none().h(px(32.))
+                .px_2().flex().items_center().rounded_md().bg(rgb(0xf1f5f9)).text_sm()
+                .child(div().whitespace_nowrap().overflow_hidden().text_ellipsis().child(text))
+                .into_any_element();
+            let mut row = div().flex().gap_2().items_center();
+            if locked {
+                row = row.child(grey(l.item_code.clone(), 150.))
+                    .child(grey(l.item_name.clone(), 150.));
+            } else {
+                row = row
+                    .child(self.se_input(Field::NoticeLine(i, 0), &l.code_q, "输入编码片段", 150., cx))
+                    .child(self.se_input(Field::NoticeLine(i, 1), &l.name_q, "输入名称片段", 150., cx));
+            }
+            row = row.child(self.se_input(Field::NoticeLine(i, 2), &l.spec_desc, "规格描述", 130., cx))
+                .child(self.se_input(Field::NoticeLine(i, 3), &l.gel_spec, "凝胶", 70., cx));
+            let gels_i = gels.clone();
+            row = row.child(self.cycle_btn(format!("notice-gel-{i}"), "▾".into(), 22.)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(f) = &mut this.notice_form {
+                        if let Some(line) = f.lines.get_mut(i) {
+                            let pos = gels_i.iter().position(|o| o == &line.gel_spec)
+                                .map(|p| (p + 1) % gels_i.len()).unwrap_or(0);
+                            line.gel_spec = gels_i[pos].clone();
+                        }
+                    }
+                    cx.notify();
+                })));
+            row = row.child(self.se_input(Field::NoticeLine(i, 4), &l.substrate, "基材", 70., cx));
+            let subs_i = subs.clone();
+            row = row.child(self.cycle_btn(format!("notice-sub-{i}"), "▾".into(), 22.)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(f) = &mut this.notice_form {
+                        if let Some(line) = f.lines.get_mut(i) {
+                            let pos = subs_i.iter().position(|o| o == &line.substrate)
+                                .map(|p| (p + 1) % subs_i.len()).unwrap_or(0);
+                            line.substrate = subs_i[pos].clone();
+                        }
+                    }
+                    cx.notify();
+                })));
+            if locked {
+                row = row.child(grey(l.qty.clone(), 70.));
+            } else {
+                row = row.child(self.se_input(Field::NoticeLine(i, 5), &l.qty, "数量", 70., cx));
+            }
+            let uom_label = if l.uom.is_empty() { "单位".to_string() } else { l.uom.clone() };
+            row = row.child(self.cycle_btn(format!("notice-uom-{i}"), uom_label, 58.)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let opts = ["片", "PCS", "个", "盒", "箱", "套", "卷", "米", "kg"];
+                    if let Some(f) = &mut this.notice_form {
+                        if let Some(line) = f.lines.get_mut(i) {
+                            let pos = opts.iter().position(|o| *o == line.uom)
+                                .map(|p| (p + 1) % opts.len()).unwrap_or(0);
+                            line.uom = opts[pos].into();
+                        }
+                    }
+                    cx.notify();
+                })));
+            row = row
+                .child(self.se_input(Field::NoticeLine(i, 6), &l.due_date, "YYYY-MM-DD", 108., cx))
+                .child(self.se_input(Field::NoticeLine(i, 7), &l.remark, "备注", 110., cx));
+            if locked {
+                row = row.child(div().px_2().py_1().rounded_md().bg(rgb(0xdbeafe))
+                    .text_sm().flex_none().child(format!("已开工单 {}", l.locked_wo)));
+            } else {
+                row = row.child(div().id(SharedString::from(format!("notice-del-{i}")))
+                    .px_2().py_1().rounded_md().bg(rgb(0xfee2e2))
+                    .text_color(rgb(0xb91c1c)).cursor_pointer().flex_none().child("删行")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(f) = &mut this.notice_form {
+                            if f.lines.len() > 1 {
+                                f.lines.remove(i);
+                            }
+                        }
+                        cx.notify();
+                    })));
+            }
+            lines_div = lines_div.child(row);
+            if !locked {
+                if let Some(matches) = self.picker_matches(
+                    Field::NoticeLine(i, 0), Field::NoticeLine(i, 1),
+                    &l.code_q, &l.name_q, &l.item_code, &l.item_name) {
+                    lines_div = lines_div.child(self.picker_dropdown(
+                        &format!("notice-pick-{i}"), &matches, cx,
+                        move |this, code, name, uom, window, cx| {
+                            let spec = this.item_of(&code)
+                                .map(|v| s(&v, "spec")).unwrap_or_default();
+                            if let Some(f) = &mut this.notice_form {
+                                if let Some(line) = f.lines.get_mut(i) {
+                                    line.item_code = code.clone();
+                                    line.item_name = name.clone();
+                                    line.code_q = code;
+                                    line.name_q = name;
+                                    if !uom.is_empty() {
+                                        line.uom = uom;
+                                    }
+                                    if line.spec_desc.trim().is_empty() && !spec.is_empty() {
+                                        line.spec_desc = spec;
+                                    }
+                                }
+                            }
+                            this.focus_field = Field::NoticeLine(i, 5);
+                            window.focus(&this.focus, cx);
+                        }));
+                }
+            }
+        }
+        panel = panel.child(lines_div);
+        panel = panel.child(div().id("notice-add-line").px_4().py_2().rounded_md()
+            .bg(rgb(0xe8eef7)).cursor_pointer().child("＋ 添加产品行")
+            .on_click(cx.listener(|this, _, _, cx| {
+                if let Some(f) = &mut this.notice_form {
+                    f.lines.push(NoticeLineUi { due_date: today_str(),
+                        ..Default::default() });
+                }
+                cx.notify();
+            })));
+        // 付款多选 / 发货 / 运费单选勾选
+        let mut pay_row = div().flex().gap_2().items_center().flex_wrap()
+            .child(head_label("付款方式"));
+        for (j, opt) in PAY_OPTS.iter().enumerate() {
+            let on = form.payment.iter().any(|p| p == opt);
+            let opt_s = opt.to_string();
+            pay_row = pay_row.child(div()
+                .id(SharedString::from(format!("notice-pay-{j}")))
+                .px_2().py_1().rounded_md().text_sm().cursor_pointer()
+                .bg(if on { rgb(0xdbeafe) } else { rgb(0xf1f5f9) })
+                .child(format!("{} {opt}", if on { "☑" } else { "□" }))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(f) = &mut this.notice_form {
+                        if let Some(pos) = f.payment.iter().position(|p| p == &opt_s) {
+                            f.payment.remove(pos);
+                        } else {
+                            f.payment.push(opt_s.clone());
+                        }
+                    }
+                    cx.notify();
+                })));
+        }
+        panel = panel.child(pay_row);
+        let mut ship_row = div().flex().gap_2().items_center().flex_wrap()
+            .child(head_label("发货方式"));
+        for (j, opt) in SHIP_OPTS.iter().enumerate() {
+            let on = form.shipping == *opt;
+            let opt_s = opt.to_string();
+            ship_row = ship_row.child(div()
+                .id(SharedString::from(format!("notice-ship-{j}")))
+                .px_2().py_1().rounded_md().text_sm().cursor_pointer()
+                .bg(if on { rgb(0xdbeafe) } else { rgb(0xf1f5f9) })
+                .child(format!("{} {opt}", if on { "☑" } else { "□" }))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(f) = &mut this.notice_form {
+                        f.shipping = opt_s.clone();
+                    }
+                    cx.notify();
+                })));
+        }
+        ship_row = ship_row.child(head_label("运费支付"));
+        for (j, opt) in FREIGHT_OPTS.iter().enumerate() {
+            let on = form.freight == *opt;
+            let opt_s = opt.to_string();
+            ship_row = ship_row.child(div()
+                .id(SharedString::from(format!("notice-freight-{j}")))
+                .px_2().py_1().rounded_md().text_sm().cursor_pointer()
+                .bg(if on { rgb(0xdbeafe) } else { rgb(0xf1f5f9) })
+                .child(format!("{} {opt}", if on { "☑" } else { "□" }))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(f) = &mut this.notice_form {
+                        f.freight = opt_s.clone();
+                    }
+                    cx.notify();
+                })));
+        }
+        panel = panel.child(ship_row);
+        if !form.error.is_empty() {
+            panel = panel.child(div().text_sm().text_color(rgb(0xdc2626))
+                .child(form.error.clone()));
+        }
+        panel = panel.child(div().flex().gap_2().justify_end()
+            .child(div().id("notice-form-cancel").px_4().py_2().rounded_md()
+                .bg(rgb(0xe8eef7)).cursor_pointer().child("取消")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.notice_form = None;
+                    this.focus_field = Field::Search;
+                    cx.notify();
+                })))
+            .child(div().id("notice-form-save").px_5().py_2().rounded_md()
+                .bg(rgb(0x2563eb)).text_color(rgb(0xffffff)).cursor_pointer()
+                .child("保存生产通知单")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.submit_notice_form();
+                    cx.notify();
+                }))));
+        div().absolute().inset_0().bg(gpui::rgba(0x0f1c2e88))
+            .flex().items_center().justify_center().child(panel).into_any_element()
+    }
+
+    fn render_generate_form(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let Some(form) = self.gen_form.clone() else { return div().into_any_element() };
+        let whs = self.usable_warehouses();
+        let mut panel = div()
+            .w(px(940.)).max_h(px(760.)).p_5().rounded_lg().bg(rgb(0xffffff)).shadow_lg()
+            .flex().flex_col().gap_3().overflow_hidden()
+            .child(div().text_lg().font_weight(gpui::FontWeight::BOLD)
+                .child(format!("生成工单 · {}", form.notice_id)))
+            .child(div().text_sm().text_color(rgb(0x5b6b7f)).child(
+                "每行产品生成一张工单：有 BOM 按所选/默认 BOM 带需求（直接子件或多级展开到原材料），没 BOM 可不引用 BOM、需求在工单里手工添加，也可不加物料直接完工。"));
+        let wh_row = |this: &Self, label: &str, value: &str, which: usize,
+                      cx: &mut Context<Self>| {
+            let whs = whs.clone();
+            div().flex().items_center().gap_2()
+                .child(div().w(px(110.)).flex_none().text_sm()
+                    .text_color(rgb(0x5b6b7f)).child(label.to_string()))
+                .child(this.cycle_btn(format!("gen-wh-{which}"), value.to_string(), 150.)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(f) = &mut this.gen_form {
+                            if !whs.is_empty() {
+                                let cur = match which {
+                                    0 => &mut f.source_warehouse,
+                                    1 => &mut f.wip_warehouse,
+                                    _ => &mut f.fg_warehouse,
+                                };
+                                let pos = whs.iter().position(|w| w == cur)
+                                    .map(|p| (p + 1) % whs.len()).unwrap_or(0);
+                                *cur = whs[pos].clone();
+                            }
+                        }
+                        cx.notify();
+                    })))
+        };
+        panel = panel.child(div().flex().gap_4().flex_wrap()
+            .child(wh_row(self, "源仓库（领料）", &form.source_warehouse, 0, cx))
+            .child(wh_row(self, "在制仓", &form.wip_warehouse, 1, cx))
+            .child(wh_row(self, "成品仓", &form.fg_warehouse, 2, cx)));
+        panel = panel.child(div().flex().gap_2().items_center().flex_wrap()
+            .child(div().w(px(110.)).flex_none().text_sm().text_color(rgb(0x5b6b7f))
+                .child("需求展开"))
+            .child(div().id("gen-explode").px_3().py_1().rounded_md().text_sm()
+                .cursor_pointer()
+                .bg(if form.explode { rgb(0xdbeafe) } else { rgb(0xf1f5f9) })
+                .child(if form.explode {
+                    "☑ 多级展开到原材料"
+                } else {
+                    "□ 直接子件（半成品单独开工单）"
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(f) = &mut this.gen_form { f.explode = !f.explode; }
+                    cx.notify();
+                })))
+            .child(div().w(px(90.)).flex_none().text_sm().text_color(rgb(0x5b6b7f))
+                .child("领料方式"))
+            .child(div().id("gen-skip").px_3().py_1().rounded_md().text_sm()
+                .cursor_pointer()
+                .bg(if form.skip_transfer { rgb(0xdbeafe) } else { rgb(0xf1f5f9) })
+                .child(if form.skip_transfer {
+                    "☑ 直接消耗源仓库（跳过领料）"
+                } else {
+                    "□ 先领料到在制仓（标准）"
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(f) = &mut this.gen_form {
+                        f.skip_transfer = !f.skip_transfer;
+                    }
+                    cx.notify();
+                }))));
+        let mut lines_div = div().id("gen-lines").flex().flex_col().gap_2()
+            .max_h(px(360.)).overflow_y_scroll();
+        for (i, l) in form.lines.iter().enumerate() {
+            let default_bom_id = default_bom(&self.data.raw, &l.item_code)
+                .map(|b| s(&b, "id")).unwrap_or_default();
+            let choice_label = if l.bom_choice == "NONE" {
+                "不引用 BOM（需求手工添加）".to_string()
+            } else if l.bom_choice.is_empty() {
+                if default_bom_id.is_empty() {
+                    "默认（无 BOM，不引用）".to_string()
+                } else {
+                    format!("默认 BOM {default_bom_id}")
+                }
+            } else {
+                format!("BOM {}", l.bom_choice)
+            };
+            let opts = l.bom_options.clone();
+            lines_div = lines_div.child(div().flex().gap_2().items_center().text_sm()
+                .child(div().w(px(44.)).flex_none().child(format!("第{}行", l.idx + 1)))
+                .child(div().w(px(180.)).flex_none().whitespace_nowrap()
+                    .overflow_hidden().text_ellipsis().child(l.item_code.clone()))
+                .child(div().w(px(240.)).flex_none().whitespace_nowrap()
+                    .overflow_hidden().text_ellipsis().child(l.item_name.clone()))
+                .child(div().w(px(110.)).flex_none()
+                    .child(format!("{} {}", fmt_qty(l.qty), l.uom)))
+                .child(self.cycle_btn(format!("gen-bom-{i}"), choice_label, 260.)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(f) = &mut this.gen_form {
+                            if let Some(line) = f.lines.get_mut(i) {
+                                let pos = opts.iter().position(|o| o == &line.bom_choice)
+                                    .map(|p| (p + 1) % opts.len()).unwrap_or(0);
+                                line.bom_choice = opts[pos].clone();
+                            }
+                        }
+                        cx.notify();
+                    }))));
+        }
+        panel = panel.child(lines_div);
+        if !form.error.is_empty() {
+            panel = panel.child(div().text_sm().text_color(rgb(0xdc2626))
+                .child(form.error.clone()));
+        }
+        panel = panel.child(div().flex().gap_2().justify_end()
+            .child(div().id("gen-cancel").px_4().py_2().rounded_md().bg(rgb(0xe8eef7))
+                .cursor_pointer().child("取消")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.gen_form = None;
+                    cx.notify();
+                })))
+            .child(div().id("gen-submit").px_5().py_2().rounded_md().bg(rgb(0x0f766e))
+                .text_color(rgb(0xffffff)).cursor_pointer().child("生成工单")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.submit_generate();
+                    cx.notify();
+                }))));
+        div().absolute().inset_0().bg(gpui::rgba(0x0f1c2e88))
+            .flex().items_center().justify_center().child(panel).into_any_element()
+    }
+}
+
+impl Erp {
+    fn render_wo_detail(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let Some(wo_id) = self.wo_detail.clone() else { return div().into_any_element() };
+        let Some(w) = find_in(&self.data.raw, "work_orders", "id", &wo_id).cloned()
+        else { return div().into_any_element() };
+        let prod = self.item_of(&s(&w, "production_item"));
+        let prod_name = prod.as_ref().map(|v| s(v, "name")).unwrap_or_default();
+        let prod_uom = prod.as_ref().map(|v| s(v, "uom")).unwrap_or_default();
+        let open = ["Not Started", "In Process"].contains(&s(&w, "status").as_str());
+        let allowed = self.has_perm("workorders");
+        let mut panel = div()
+            .w(px(1020.)).max_h(px(780.)).p_5().rounded_lg().bg(rgb(0xffffff)).shadow_lg()
+            .flex().flex_col().gap_3().overflow_hidden()
+            .child(div().text_lg().font_weight(gpui::FontWeight::BOLD).child(format!(
+                "{} · {} · {}", wo_id, prod_name, status_cn(&s(&w, "status")))))
+            .child(div().text_sm().text_color(rgb(0x5b6b7f)).child(format!(
+                "{} · {} · {}{} · 计划/已完工 {} / {} {} · {} → {} → {} · 计划 {} ~ {} · 实际 {} / {}",
+                s(&w, "production_item"),
+                if s(&w, "bom_id").is_empty() {
+                    "不引用 BOM（需求手工添加）".to_string()
+                } else {
+                    format!("BOM {}", s(&w, "bom_id"))
+                },
+                if fbool(&w, "explode") { "多级展开 · " } else { "" },
+                if fbool(&w, "skip_transfer") { "直接消耗源仓" } else { "先领料到在制仓" },
+                fmt_qty(fnum(&w, "qty")), fmt_qty(fnum(&w, "produced_qty")), prod_uom,
+                s(&w, "source_warehouse"), s(&w, "wip_warehouse"), s(&w, "fg_warehouse"),
+                if s(&w, "planned_start").is_empty() { "—".into() } else { s(&w, "planned_start") },
+                if s(&w, "planned_end").is_empty() { "—".into() } else { s(&w, "planned_end") },
+                if s(&w, "actual_start").is_empty() { "—".into() } else { s(&w, "actual_start") },
+                if s(&w, "actual_end").is_empty() { "—".into() } else { s(&w, "actual_end") },
+            )));
+        if !self.wo_error.is_empty() {
+            panel = panel.child(div().text_sm().text_color(rgb(0xdc2626))
+                .child(self.wo_error.clone()));
+        }
+        // 领料模式
+        if let Some(qtys) = self.wo_transfer.clone() {
+            panel = panel.child(div().font_weight(gpui::FontWeight::BOLD).child(format!(
+                "工单领料 · 源仓库 → {}，批次 FEFO 先到期先出、过期拦截，生成库存单据与台账",
+                s(&w, "wip_warehouse"))));
+            let mut body = div().id("wo-transfer-body").flex().flex_col().gap_2()
+                .max_h(px(420.)).overflow_y_scroll().text_sm();
+            body = body.child(div().flex().gap_2().font_weight(gpui::FontWeight::BOLD)
+                .text_color(rgb(0x5b6b7f))
+                .child(div().w(px(180.)).flex_none().child("物料编码"))
+                .child(div().w(px(280.)).flex_none().child("物料名称"))
+                .child(div().w(px(110.)).flex_none().child("源仓库"))
+                .child(div().w(px(100.)).flex_none().child("未领需求"))
+                .child(div().w(px(100.)).flex_none().child("源仓库存"))
+                .child(div().w(px(130.)).flex_none().child("本次领料")));
+            for (i, it) in wo_items_of(&w).iter().enumerate() {
+                let remain = (fnum(it, "required_qty") - fnum(it, "transferred_qty")).max(0.0);
+                let have = self.bin_qty_wh(&s(it, "item_code"), &s(it, "source_warehouse"));
+                body = body.child(div().flex().gap_2().items_center()
+                    .child(div().w(px(180.)).flex_none().whitespace_nowrap()
+                        .overflow_hidden().text_ellipsis().child(s(it, "item_code")))
+                    .child(div().w(px(280.)).flex_none().whitespace_nowrap()
+                        .overflow_hidden().text_ellipsis()
+                        .child(self.item_of(&s(it, "item_code"))
+                            .map(|v| s(&v, "name")).unwrap_or_default()))
+                    .child(div().w(px(110.)).flex_none().child(s(it, "source_warehouse")))
+                    .child(div().w(px(100.)).flex_none()
+                        .child(format!("{} {}", fmt_qty(remain), s(it, "uom"))))
+                    .child(div().w(px(100.)).flex_none().child(fmt_qty(have)))
+                    .child(self.se_input(Field::WoTransfer(i),
+                        qtys.get(i).map(|x| x.as_str()).unwrap_or(""), "数量", 130., cx)));
+            }
+            panel = panel.child(body);
+            panel = panel.child(div().flex().gap_2().justify_end()
+                .child(div().id("wo-transfer-back").px_4().py_2().rounded_md()
+                    .bg(rgb(0xe8eef7)).cursor_pointer().child("返回")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.wo_transfer = None;
+                        this.wo_error.clear();
+                        cx.notify();
+                    })))
+                .child(div().id("wo-transfer-submit").px_5().py_2().rounded_md()
+                    .bg(rgb(0x0f766e)).text_color(rgb(0xffffff)).cursor_pointer()
+                    .child("确认领料")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.submit_wo_transfer();
+                        cx.notify();
+                    }))));
+            return div().absolute().inset_0().bg(gpui::rgba(0x0f1c2e88))
+                .flex().items_center().justify_center().child(panel).into_any_element();
+        }
+        // 完工模式
+        if let Some((qty_s, batch, expiry)) = self.wo_finish.clone() {
+            let remain = fnum(&w, "qty") - fnum(&w, "produced_qty");
+            let has_batch = prod.as_ref().map(|v| fbool(v, "has_batch")).unwrap_or(false);
+            panel = panel.child(div().font_weight(gpui::FontWeight::BOLD).child(format!(
+                "完工入库 · 按完工比例消耗{}物料，成品入「{}」；未领足不能超额完工",
+                if fbool(&w, "skip_transfer") { "源仓库" } else { "在制仓" },
+                s(&w, "fg_warehouse"))));
+            panel = panel.child(div().flex().gap_3().items_center().text_sm()
+                .child(div().w(px(150.)).flex_none().child(format!(
+                    "本次完工数量 *（剩余 {}）", fmt_qty(remain))))
+                .child(self.se_input(Field::WoFinish(0), &qty_s, "数量", 130., cx))
+                .child(div().w(px(170.)).flex_none().child(if has_batch {
+                    "成品批号（留空自动生成）"
+                } else {
+                    "成品批号（不启用批次）"
+                }))
+                .child(self.se_input(Field::WoFinish(1), &batch, "批号", 170., cx))
+                .child(div().w(px(90.)).flex_none().child("到期日"))
+                .child(self.se_input(Field::WoFinish(2), &expiry, "留空按保质期", 150., cx)));
+            panel = panel.child(div().flex().gap_2().justify_end()
+                .child(div().id("wo-finish-back").px_4().py_2().rounded_md()
+                    .bg(rgb(0xe8eef7)).cursor_pointer().child("返回")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.wo_finish = None;
+                        this.wo_error.clear();
+                        cx.notify();
+                    })))
+                .child(div().id("wo-finish-submit").px_5().py_2().rounded_md()
+                    .bg(rgb(0x2563eb)).text_color(rgb(0xffffff)).cursor_pointer()
+                    .child("确认完工")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.submit_wo_finish();
+                        cx.notify();
+                    }))));
+            return div().absolute().inset_0().bg(gpui::rgba(0x0f1c2e88))
+                .flex().items_center().justify_center().child(panel).into_any_element();
+        }
+        // 详情：需求表
+        let mut body = div().id("wo-items-body").flex().flex_col().gap_1()
+            .max_h(px(380.)).overflow_y_scroll().text_sm();
+        body = body.child(div().flex().gap_2().font_weight(gpui::FontWeight::BOLD)
+            .text_color(rgb(0x5b6b7f))
+            .child(div().w(px(180.)).flex_none().child("物料编码"))
+            .child(div().w(px(280.)).flex_none().child("物料名称"))
+            .child(div().w(px(110.)).flex_none().child("源仓库"))
+            .child(div().w(px(90.)).flex_none().child("需求"))
+            .child(div().w(px(90.)).flex_none().child("已领"))
+            .child(div().w(px(90.)).flex_none().child("已耗"))
+            .child(div().w(px(100.)).flex_none().child("源仓库存"))
+            .child(div().flex_1().child("状态")));
+        let items = wo_items_of(&w);
+        if items.is_empty() {
+            body = body.child(div().text_color(rgb(0x5b6b7f)).child(
+                "无需求物料：可手工添加，或不加物料直接完工。"));
+        }
+        for it in &items {
+            let have = self.bin_qty_wh(&s(it, "item_code"), &s(it, "source_warehouse"));
+            let remain = fnum(it, "required_qty") - fnum(it, "transferred_qty");
+            let state = if fbool(&w, "skip_transfer") {
+                if fnum(it, "consumed_qty") >= fnum(it, "required_qty") - EPS {
+                    "已耗完".to_string()
+                } else {
+                    "待消耗".into()
+                }
+            } else if remain <= EPS {
+                "已领齐".into()
+            } else if have >= remain {
+                format!("待领 {}", fmt_qty(remain))
+            } else {
+                format!("缺料 {}", fmt_qty(remain - have))
+            };
+            body = body.child(div().flex().gap_2().items_center()
+                .child(div().w(px(180.)).flex_none().whitespace_nowrap()
+                    .overflow_hidden().text_ellipsis().child(s(it, "item_code")))
+                .child(div().w(px(280.)).flex_none().whitespace_nowrap()
+                    .overflow_hidden().text_ellipsis()
+                    .child(self.item_of(&s(it, "item_code"))
+                        .map(|v| s(&v, "name")).unwrap_or_default()))
+                .child(div().w(px(110.)).flex_none().child(s(it, "source_warehouse")))
+                .child(div().w(px(90.)).flex_none()
+                    .child(format!("{} {}", fmt_qty(fnum(it, "required_qty")), s(it, "uom"))))
+                .child(div().w(px(90.)).flex_none()
+                    .child(fmt_qty(fnum(it, "transferred_qty"))))
+                .child(div().w(px(90.)).flex_none()
+                    .child(fmt_qty(fnum(it, "consumed_qty"))))
+                .child(div().w(px(100.)).flex_none().child(fmt_qty(have)))
+                .child(div().flex_1().child(state)));
+        }
+        panel = panel.child(body);
+        // 手工添加需求
+        if open && allowed {
+            if let Some(add) = self.wo_add.clone() {
+                let whs = self.usable_warehouses();
+                let mut add_row = div().flex().gap_2().items_center().text_sm()
+                    .child(div().w(px(150.)).flex_none().text_color(rgb(0x5b6b7f))
+                        .child("手工添加需求物料"))
+                    .child(self.se_input(Field::WoAdd(0), &add.code_q, "编码片段", 170., cx))
+                    .child(self.se_input(Field::WoAdd(1), &add.name_q, "名称片段", 220., cx))
+                    .child(div().w(px(56.)).flex_none()
+                        .child(if add.uom.is_empty() { "—".into() } else { add.uom.clone() }))
+                    .child(self.se_input(Field::WoAdd(2), &add.qty, "需求数量", 100., cx));
+                let whs2 = whs.clone();
+                add_row = add_row.child(self.cycle_btn("wo-add-wh".into(),
+                    add.source_warehouse.clone(), 130.)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(a) = &mut this.wo_add {
+                            if !whs2.is_empty() {
+                                let pos = whs2.iter()
+                                    .position(|x| x == &a.source_warehouse)
+                                    .map(|p| (p + 1) % whs2.len()).unwrap_or(0);
+                                a.source_warehouse = whs2[pos].clone();
+                            }
+                        }
+                        cx.notify();
+                    })));
+                add_row = add_row.child(div().id("wo-add-submit").px_4().py_2()
+                    .rounded_md().bg(rgb(0xe8eef7)).cursor_pointer().child("＋ 添加")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.submit_wo_add();
+                        cx.notify();
+                    })));
+                panel = panel.child(add_row);
+                if let Some(matches) = self.picker_matches(
+                    Field::WoAdd(0), Field::WoAdd(1),
+                    &add.code_q, &add.name_q, &add.item_code, &add.item_name) {
+                    panel = panel.child(self.picker_dropdown("wo-add-pick", &matches, cx,
+                        |this, code, name, uom, window, cx| {
+                            if let Some(a) = &mut this.wo_add {
+                                a.item_code = code.clone();
+                                a.item_name = name.clone();
+                                a.code_q = code;
+                                a.name_q = name;
+                                a.uom = uom;
+                            }
+                            this.focus_field = Field::WoAdd(2);
+                            window.focus(&this.focus, cx);
+                        }));
+                }
+            }
+        }
+        // 操作按钮 + 确认
+        let mut foot = div().flex().gap_2().justify_end().items_center().flex_wrap();
+        if !allowed {
+            foot = foot.child(div().text_sm().text_color(rgb(0x9aa8ba))
+                .child("无生产通知单/工单权限，只能查看"));
+        }
+        if open && allowed && !self.wo_confirm.is_empty() {
+            let (msg, action) = match self.wo_confirm.as_str() {
+                "cancel" => (format!("取消工单 {wo_id}？已领未耗物料将自动退回源仓库。"),
+                    "cancel"),
+                "close" => (format!("关闭工单 {wo_id}？剩余不再生产，在制仓余料退回源仓库。"),
+                    "close"),
+                _ => (format!("删除工单 {wo_id}？只有未开工可删。"), "delete"),
+            };
+            foot = foot.child(div().text_sm().text_color(rgb(0xb91c1c)).child(msg))
+                .child(div().id("wo-confirm-yes").px_4().py_2().rounded_md()
+                    .bg(rgb(0xdc2626)).text_color(rgb(0xffffff)).cursor_pointer()
+                    .child("确认")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.wo_cancel_close_delete(action);
+                        cx.notify();
+                    })))
+                .child(div().id("wo-confirm-no").px_4().py_2().rounded_md()
+                    .bg(rgb(0xe8eef7)).cursor_pointer().child("返回")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.wo_confirm.clear();
+                        cx.notify();
+                    })));
+        } else if open && allowed {
+            if !fbool(&w, "skip_transfer") {
+                let items2 = items.clone();
+                let w2 = w.clone();
+                foot = foot.child(div().id("wo-transfer-open").px_4().py_2()
+                    .rounded_md().bg(rgb(0x0f766e)).text_color(rgb(0xffffff))
+                    .cursor_pointer().child("领料")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.wo_transfer = Some(items2.iter().map(|it| {
+                            let remain = (fnum(it, "required_qty")
+                                - fnum(it, "transferred_qty")).max(0.0);
+                            let have = this.bin_qty_wh(&s(it, "item_code"),
+                                &s(it, "source_warehouse"));
+                            let dflt = if s(it, "source_warehouse")
+                                == s(&w2, "wip_warehouse") {
+                                remain
+                            } else {
+                                remain.min(have)
+                            };
+                            fmt_full(dflt)
+                        }).collect());
+                        this.wo_error.clear();
+                        this.focus_field = Field::WoTransfer(0);
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                    })));
+            }
+            let remain = fnum(&w, "qty") - fnum(&w, "produced_qty");
+            foot = foot.child(div().id("wo-finish-open").px_4().py_2().rounded_md()
+                .bg(rgb(0x2563eb)).text_color(rgb(0xffffff)).cursor_pointer()
+                .child("完工入库")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.wo_finish = Some((fmt_full(remain), String::new(), String::new()));
+                    this.wo_error.clear();
+                    this.focus_field = Field::WoFinish(0);
+                    window.focus(&this.focus, cx);
+                    cx.notify();
+                })))
+                .child(div().id("wo-close-open").px_4().py_2().rounded_md()
+                    .bg(rgb(0xe8eef7)).cursor_pointer().child("关闭工单")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.wo_confirm = "close".into();
+                        cx.notify();
+                    })))
+                .child(div().id("wo-cancel-open").px_4().py_2().rounded_md()
+                    .bg(rgb(0xfee2e2)).text_color(rgb(0xb91c1c)).cursor_pointer()
+                    .child("取消工单")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.wo_confirm = "cancel".into();
+                        cx.notify();
+                    })));
+            if s(&w, "status") == "Not Started" {
+                foot = foot.child(div().id("wo-delete-open").px_4().py_2().rounded_md()
+                    .bg(rgb(0xfee2e2)).text_color(rgb(0xb91c1c)).cursor_pointer()
+                    .child("删除")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.wo_confirm = "delete".into();
+                        cx.notify();
+                    })));
+            }
+        }
+        foot = foot.child(div().id("wo-detail-close").px_4().py_2().rounded_md()
+            .bg(rgb(0xe8eef7)).cursor_pointer().child("关闭")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.wo_detail = None;
+                this.wo_transfer = None;
+                this.wo_finish = None;
+                this.wo_confirm.clear();
+                this.wo_error.clear();
+                this.focus_field = Field::Search;
+                cx.notify();
+            })));
+        panel = panel.child(foot);
+        div().absolute().inset_0().bg(gpui::rgba(0x0f1c2e88))
+            .flex().items_center().justify_center().child(panel).into_any_element()
+    }
+}
+
+
 // ---------- 批次 / 库存单据核心（逐条对齐 Go 版 main.go） ----------
 // create/reverse/upsert 在克隆上执行，成功才提交回 raw：整单拒绝、不落半单（同 Go mutate 回滚）。
 const EPS: f64 = 1e-9;
@@ -3657,9 +6295,14 @@ struct SeInputLine {
     expiry_date: String,
 }
 
-/// 新建提交库存单据（Go createStockEntry，仅入库/出库/调拨；入库 rate=0 同 Go 界面，不显示金额）。
+/// 新建提交库存单据（Go createStockEntry，入库/出库/调拨 + 工单领料/退料；
+/// 入库 rate=0 同 Go 界面，不显示金额）。wo_id 非空时单据/台账带 work_order_id。
 fn create_stock_entry(raw: &mut HashMap<String, Vec<Value>>, counters: &mut serde_json::Map<String, Value>,
                       purpose: &str, remarks: &str, lines: &[SeInputLine]) -> Result<String, String> {
+    create_stock_entry_wo(raw, counters, purpose, "", remarks, lines)
+}
+fn create_stock_entry_wo(raw: &mut HashMap<String, Vec<Value>>, counters: &mut serde_json::Map<String, Value>,
+                      purpose: &str, wo_id: &str, remarks: &str, lines: &[SeInputLine]) -> Result<String, String> {
     let mut r = raw.clone();
     let mut c = counters.clone();
     let out = (|| {
@@ -3687,7 +6330,7 @@ fn create_stock_entry(raw: &mut HashMap<String, Vec<Value>>, counters: &mut serd
                 "Material Receipt" => {
                     check_warehouse_usable(&r, &ln.target_warehouse)?;
                     let b = ensure_batch(&mut r, &mut c, &it, &ln.batch_no, &ln.mfg_date, &ln.expiry_date)?;
-                    post_sle(&mut r, &mut c, &se_id, purpose, "", &ln.item_code,
+                    post_sle(&mut r, &mut c, &se_id, purpose, wo_id, &ln.item_code,
                              &ln.target_warehouse, &b, ln.qty, 0.0)?;
                     let mut d = detail(ln.qty, &b, 0.0);
                     if let Some(o) = d.as_object_mut() { o.remove("source_warehouse"); }
@@ -3697,24 +6340,26 @@ fn create_stock_entry(raw: &mut HashMap<String, Vec<Value>>, counters: &mut serd
                     check_warehouse_usable(&r, &ln.source_warehouse)?;
                     let allocs = allocate(&r, &ln.item_code, &ln.source_warehouse, ln.qty, &ln.batch_no, true)?;
                     for (batch, q) in allocs {
-                        let rate = post_sle(&mut r, &mut c, &se_id, purpose, "", &ln.item_code,
+                        let rate = post_sle(&mut r, &mut c, &se_id, purpose, wo_id, &ln.item_code,
                                             &ln.source_warehouse, &batch, -q, 0.0)?;
                         let mut d = detail(q, &batch, round_p(rate, 6));
                         if let Some(o) = d.as_object_mut() { o.remove("target_warehouse"); }
                         expanded.push(d);
                     }
                 }
-                "Material Transfer" => {
+                "Material Transfer" | "Material Transfer for Manufacture" | "Material Return" => {
                     check_warehouse_usable(&r, &ln.source_warehouse)?;
                     check_warehouse_usable(&r, &ln.target_warehouse)?;
                     if ln.source_warehouse == ln.target_warehouse {
                         return Err(format!("物料 {} 源仓库与目标仓库不能相同", ln.item_code));
                     }
-                    let allocs = allocate(&r, &ln.item_code, &ln.source_warehouse, ln.qty, &ln.batch_no, true)?;
+                    // 退料不拦过期（Go allocate blockExpired = purpose != Material Return）
+                    let allocs = allocate(&r, &ln.item_code, &ln.source_warehouse, ln.qty,
+                        &ln.batch_no, purpose != "Material Return")?;
                     for (batch, q) in allocs {
-                        let rate = post_sle(&mut r, &mut c, &se_id, purpose, "", &ln.item_code,
+                        let rate = post_sle(&mut r, &mut c, &se_id, purpose, wo_id, &ln.item_code,
                                             &ln.source_warehouse, &batch, -q, 0.0)?;
-                        post_sle(&mut r, &mut c, &se_id, purpose, "", &ln.item_code,
+                        post_sle(&mut r, &mut c, &se_id, purpose, wo_id, &ln.item_code,
                                  &ln.target_warehouse, &batch, q, rate)?;
                         expanded.push(detail(q, &batch, round_p(rate, 6)));
                     }
@@ -3726,6 +6371,7 @@ fn create_stock_entry(raw: &mut HashMap<String, Vec<Value>>, counters: &mut serd
         se.insert("id".into(), Value::String(se_id.clone()));
         se.insert("purpose".into(), Value::String(purpose.into()));
         se.insert("posting_date".into(), Value::String(today_str()));
+        set_opt(&mut se, "work_order_id", wo_id);
         se.insert("status".into(), Value::String("Submitted".into()));
         se.insert("details".into(), Value::Array(expanded));
         set_opt(&mut se, "remarks", remarks.trim());
@@ -4176,14 +6822,21 @@ impl Render for Erp {
                 "操作人：{}",
                 if self.operator.is_empty() { "（未设密码）" } else { &self.operator }
             )))
-            .child(div().px_2().text_xs().text_color(rgb(0x8fa6c4)).child("GPUI v0.5.0 BOM 可写"));
+            .child(div().px_2().text_xs().text_color(rgb(0x8fa6c4)).child("GPUI v0.6.0 通知单/工单可写"));
         let content = match nav {
             0 => self.render_dashboard().into_any_element(),
             4 => self.render_boms(cx),
+            5 => self.render_notices(cx),
             11 => self.render_settings().into_any_element(),
             _ => self.render_module(cx),
         };
-        let form_overlay = if self.bom_form.is_some() {
+        let form_overlay = if self.notice_form.is_some() {
+            Some(self.render_notice_form(cx))
+        } else if self.gen_form.is_some() {
+            Some(self.render_generate_form(cx))
+        } else if self.wo_detail.is_some() {
+            Some(self.render_wo_detail(cx))
+        } else if self.bom_form.is_some() {
             Some(self.render_bom_form(cx))
         } else if self.bom_copy.is_some() {
             Some(self.render_bom_copy(cx))
@@ -4689,6 +7342,376 @@ mod tests {
         let exploded = explode_bom(&data2.raw, &v2, 100.0, true);
         assert!((req_qty(&exploded, "TEST-GPUI-BOM-RM") - 4.62).abs() < 1e-9);
         assert_eq!(req_qty(&exploded, "TEST-GPUI-BOM-BOX"), 104.0);
+        let bak = db_path().parent().unwrap().join("backup")
+            .join(format!("qd_erp_{}.db", today_str()));
+        assert!(bak.exists(), "backup missing");
+    }
+
+
+    fn wo_synth() -> (HashMap<String, Vec<Value>>, serde_json::Map<String, Value>) {
+        let mut raw: HashMap<String, Vec<Value>> = HashMap::new();
+        raw.insert("items".into(), vec![
+            serde_json::json!({"code":"FG","name":"成品电极","group":"成品","uom":"片","has_batch":true,"shelf_life_days":730,"disabled":false}),
+            serde_json::json!({"code":"FG2","name":"无BOM成品","group":"成品","uom":"片","has_batch":true,"shelf_life_days":730,"disabled":false}),
+            serde_json::json!({"code":"SEMI","name":"半成品胶","group":"半成品","uom":"片","disabled":false}),
+            serde_json::json!({"code":"RM-A","name":"凝胶","group":"原材料","uom":"kg","has_batch":true,"shelf_life_days":365,"disabled":false}),
+            serde_json::json!({"code":"RM-B","name":"离型膜","group":"原材料","uom":"米","disabled":false}),
+            serde_json::json!({"code":"BOX","name":"纸盒","group":"包材","uom":"PCS","disabled":false}),
+        ]);
+        raw.insert("warehouses".into(), vec![
+            serde_json::json!({"name":"所有仓库","is_group":true,"disabled":false}),
+            serde_json::json!({"name":"原材料仓","is_group":false,"disabled":false}),
+            serde_json::json!({"name":"包材仓","is_group":false,"disabled":false}),
+            serde_json::json!({"name":"在制仓","is_group":false,"disabled":false}),
+            serde_json::json!({"name":"成品仓","is_group":false,"disabled":false}),
+        ]);
+        for t in ["batches", "boms", "notices", "work_orders", "stock_entries", "ledger",
+                  "people", "customers", "templates", "equipment"] {
+            raw.insert(t.into(), Vec::new());
+        }
+        (raw, serde_json::Map::new())
+    }
+    fn nl(code: &str, qty: f64) -> NoticeLineInput {
+        NoticeLineInput { item_code: code.into(), qty, due_date: "2027-01-10".into(),
+            ..Default::default() }
+    }
+    fn ni(customer: &str, lines: Vec<NoticeLineInput>) -> NoticeInput {
+        NoticeInput { customer: customer.into(), salesman: "王虎".into(),
+            maker: "彭雪".into(), shipping: "快递".into(), freight: "我司承担".into(),
+            payment: vec!["货到付款".into()], lines, ..Default::default() }
+    }
+    fn wo_of(raw: &HashMap<String, Vec<Value>>, id: &str) -> Value {
+        find_in(raw, "work_orders", "id", id).unwrap().clone()
+    }
+    fn wo_item(raw: &HashMap<String, Vec<Value>>, wo_id: &str, code: &str) -> Value {
+        wo_items_of(&wo_of(raw, wo_id)).into_iter()
+            .find(|v| s(v, "item_code") == code).unwrap()
+    }
+
+    #[test]
+    fn wo_flow() {
+        // 签名 data URI 解码（SVG/PNG，纸面审核/制表调用）
+        let (fmt, bytes) = decode_signature(
+            "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=").unwrap();
+        assert_eq!(fmt, gpui::ImageFormat::Svg);
+        assert_eq!(bytes, b"<svg></svg>");
+        assert!(decode_signature("").is_none());
+        assert!(decode_signature("data:image/png;base64,@@@").is_none());
+
+        let (mut raw, mut counters) = wo_synth();
+        // BOM：FG = SEMI 1（在制仓）+ RM-A 2 + BOX 1/25；SEMI = RM-B 3
+        let semi_bom = save_bom(&mut raw, None, None,
+            &bi("SEMI", "", true, vec![bl("RM-B", 3.0, 0.0, "原材料仓", "")])).unwrap();
+        finalize_bom(&mut raw, &semi_bom).unwrap();
+        let fg_bom = save_bom(&mut raw, None, None, &bi("FG", "客户甲", true, vec![
+            bl("SEMI", 1.0, 0.0, "在制仓", ""),
+            bl("RM-A", 2.0, 0.0, "原材料仓", ""),
+            bl("BOX", 0.04, 0.0, "包材仓", "一盒装25PCS"),
+        ])).unwrap();
+        finalize_bom(&mut raw, &fg_bom).unwrap();
+        // 期初库存：RM-A 三批（近效期/远效期/过期）、BOX、SEMI（在制仓）、RM-B
+        let mut near = line("RM-A", 100.0, "", "原材料仓", "NEAR");
+        near.expiry_date = "2027-06-01".into();
+        let mut far = line("RM-A", 150.0, "", "原材料仓", "FAR");
+        far.expiry_date = "2028-06-01".into();
+        let mut exp = line("RM-A", 50.0, "", "原材料仓", "EXPIRED");
+        exp.expiry_date = "2020-01-01".into();
+        create_stock_entry(&mut raw, &mut counters, "Material Receipt", "期初", &[
+            near, far, exp,
+            line("BOX", 20.0, "", "包材仓", ""),
+            line("SEMI", 150.0, "", "在制仓", ""),
+            line("RM-B", 500.0, "", "原材料仓", ""),
+        ]).unwrap();
+
+        // 通知单校验：客户空/产品不存在/数量 0
+        assert!(save_notice(&mut raw, &mut counters, None,
+            &ni("", vec![nl("FG", 1.0)])).is_err());
+        assert!(save_notice(&mut raw, &mut counters, None,
+            &ni("客户甲", vec![nl("NOPE", 1.0)])).unwrap_err().contains("不在物料主数据"));
+        assert!(save_notice(&mut raw, &mut counters, None,
+            &ni("客户甲", vec![nl("FG", 0.0)])).is_err());
+        assert!(rows_of(&raw, "notices").is_empty(), "校验失败不落半单");
+
+        // 新建通知单：单号空自动 QDW+日期+序号，订单号空等于通知单号
+        let mut line1 = nl("FG", 100.0);
+        line1.spec_desc = "261*170mm".into();
+        line1.gel_spec = "低电阻凝胶".into();
+        line1.substrate = "白色泡棉".into();
+        line1.remark = "1片/铝箔袋".into();
+        let nid = save_notice(&mut raw, &mut counters, None,
+            &ni("客户甲", vec![line1, nl("FG2", 10.0)])).unwrap();
+        assert!(nid.starts_with(&format!("QDW{}", today_str().replace('-', ""))), "{nid}");
+        assert_eq!(nid.len(), 3 + 8 + 6);
+        let n = find_in(&raw, "notices", "id", &nid).unwrap().clone();
+        assert_eq!(s(&n, "order_no"), nid, "订单号空等于通知单号");
+        assert_eq!(s(&notice_lines_of(&n)[0], "uom"), "片", "单位带出");
+        assert_eq!(notice_status(&raw, &n), "待生产");
+        // 单号重复拦截
+        let mut dup = ni("客户甲", vec![nl("FG", 1.0)]);
+        dup.id = nid.clone();
+        assert!(save_notice(&mut raw, &mut counters, None, &dup)
+            .unwrap_err().contains("已存在"));
+
+        // 逐行生成工单：FG 按默认 BOM 直接子件；FG2 无 BOM 自动不引用
+        let created = generate_notice_wos(&mut raw, &mut counters, &nid, &[],
+            "原材料仓", "在制仓", "成品仓", false, false).unwrap();
+        assert_eq!(created.len(), 2);
+        let (wo1, wo2) = (created[0].clone(), created[1].clone());
+        let w1 = wo_of(&raw, &wo1);
+        assert_eq!(s(&w1, "bom_id"), fg_bom);
+        assert_eq!(s(&w1, "notice_id"), nid);
+        assert_eq!(s(&w1, "status"), "Not Started");
+        assert_eq!(fnum(&wo_item(&raw, &wo1, "SEMI"), "required_qty"), 100.0);
+        assert_eq!(s(&wo_item(&raw, &wo1, "SEMI"), "source_warehouse"), "在制仓");
+        assert_eq!(fnum(&wo_item(&raw, &wo1, "RM-A"), "required_qty"), 200.0);
+        assert_eq!(fnum(&wo_item(&raw, &wo1, "BOX"), "required_qty"), 4.0);
+        let w2 = wo_of(&raw, &wo2);
+        assert!(fbool(&w2, "no_bom") && wo_items_of(&w2).is_empty(), "无 BOM 工单需求为空");
+        let n = find_in(&raw, "notices", "id", &nid).unwrap().clone();
+        assert_eq!(s(&notice_lines_of(&n)[0], "work_order_id"), wo1);
+        assert_eq!(notice_status(&raw, &n), "生产中");
+        // 重复生成拦截
+        assert!(generate_notice_wos(&mut raw, &mut counters, &nid, &[],
+            "原材料仓", "在制仓", "成品仓", false, false).is_err());
+
+        // 已生成工单通知单删拦截；编辑锁定行产品/数量，删锁定行拦截
+        assert!(delete_notice(&mut raw, &nid).unwrap_err().contains("不能删除通知单"));
+        let mut edited = ni("客户甲", vec![nl("FG2", 999.0), nl("FG2", 10.0)]);
+        edited.order_no = "合同-001".into();
+        save_notice(&mut raw, &mut counters, Some(&nid), &edited).unwrap();
+        let n = find_in(&raw, "notices", "id", &nid).unwrap().clone();
+        assert_eq!(s(&notice_lines_of(&n)[0], "item_code"), "FG", "锁定行产品不变");
+        assert_eq!(fnum(&notice_lines_of(&n)[0], "qty"), 100.0, "锁定行数量不变");
+        assert_eq!(s(&notice_lines_of(&n)[0], "work_order_id"), wo1, "工单关联保留");
+        assert_eq!(s(&n, "order_no"), "合同-001");
+        assert!(save_notice(&mut raw, &mut counters, Some(&nid),
+            &ni("客户甲", vec![nl("FG", 100.0)])).is_err(), "删锁定行拦截");
+
+        // 部分领料：RM-A 120（FEFO NEAR 100 + FAR 20，过期批不动）、BOX 4、SEMI 100（已在在制仓）
+        let items = wo_items_of(&wo_of(&raw, &wo1));
+        let idx_of = |code: &str| items.iter().position(|v| s(v, "item_code") == code).unwrap();
+        let se_id = transfer_material(&mut raw, &mut counters, &wo1, &[
+            (idx_of("RM-A"), 120.0), (idx_of("BOX"), 4.0), (idx_of("SEMI"), 100.0),
+        ]).unwrap();
+        let se = find_in(&raw, "stock_entries", "id", &se_id).unwrap().clone();
+        assert_eq!(s(&se, "purpose"), "Material Transfer for Manufacture");
+        assert_eq!(s(&se, "work_order_id"), wo1);
+        assert_eq!(bin_qty(&raw, "RM-A", "原材料仓", "NEAR"), 0.0);
+        assert_eq!(bin_qty(&raw, "RM-A", "原材料仓", "FAR"), 130.0);
+        assert_eq!(bin_qty(&raw, "RM-A", "原材料仓", "EXPIRED"), 50.0, "过期批不领");
+        assert_eq!(bin_qty(&raw, "RM-A", "在制仓", "NEAR"), 100.0);
+        assert_eq!(bin_qty(&raw, "RM-A", "在制仓", "FAR"), 20.0);
+        assert_eq!(bin_qty(&raw, "BOX", "在制仓", ""), 4.0);
+        assert_eq!(bin_qty(&raw, "SEMI", "在制仓", ""), 150.0, "已在在制仓不走台账");
+        assert_eq!(fnum(&wo_item(&raw, &wo1, "RM-A"), "transferred_qty"), 120.0);
+        assert_eq!(s(&wo_of(&raw, &wo1), "status"), "In Process");
+        // 超领拦截
+        assert!(transfer_material(&mut raw, &mut counters, &wo1,
+            &[(idx_of("RM-A"), 81.0)]).unwrap_err().contains("超过未领需求"));
+        // 工单领料单不可直接冲销
+        assert!(reverse_stock_entry(&mut raw, &mut counters, &se_id)
+            .unwrap_err().contains("工单单据"));
+
+        // 分批完工 40：消耗 SEMI 40 / RM-A 80 / BOX 1.6，成品入成品仓自动批次
+        let fin1 = finish_work_order(&mut raw, &mut counters, &wo1, 40.0, "", "").unwrap();
+        let se = find_in(&raw, "stock_entries", "id", &fin1).unwrap().clone();
+        assert_eq!(s(&se, "purpose"), "Manufacture");
+        assert_eq!(s(&se, "work_order_id"), wo1);
+        assert_eq!(fnum(&wo_of(&raw, &wo1), "produced_qty"), 40.0);
+        assert_eq!(s(&wo_of(&raw, &wo1), "status"), "In Process");
+        assert_eq!(bin_qty(&raw, "SEMI", "在制仓", ""), 110.0);
+        assert_eq!(bin_qty(&raw, "RM-A", "在制仓", "NEAR"), 20.0, "FEFO 先耗近效期");
+        assert_eq!(bin_qty(&raw, "BOX", "在制仓", ""), 2.4);
+        let fg_bins: f64 = compute_bins(&raw).iter()
+            .filter(|((c, w, _), _)| c == "FG" && w == "成品仓")
+            .map(|(_, (q, _, _))| *q).sum();
+        assert_eq!(fg_bins, 40.0);
+        // 超额完工拦截（剩余 60，完工 61）
+        assert!(finish_work_order(&mut raw, &mut counters, &wo1, 61.0, "", "")
+            .unwrap_err().contains("超过工单剩余"));
+        // 未领足不能完工剩余 60（RM-A 累计需耗 200，已领 120）
+        assert!(finish_work_order(&mut raw, &mut counters, &wo1, 60.0, "", "")
+            .unwrap_err().contains("请先领料"));
+        // 补领 RM-A 80（FAR），完工 60 结单
+        transfer_material(&mut raw, &mut counters, &wo1,
+            &[(idx_of("RM-A"), 80.0)]).unwrap();
+        assert_eq!(bin_qty(&raw, "RM-A", "原材料仓", "FAR"), 50.0);
+        finish_work_order(&mut raw, &mut counters, &wo1, 60.0, "FG-LOT-1", "").unwrap();
+        assert_eq!(s(&wo_of(&raw, &wo1), "status"), "Completed");
+        assert_eq!(fnum(&wo_item(&raw, &wo1, "RM-A"), "consumed_qty"), 200.0);
+        assert_eq!(bin_qty(&raw, "RM-A", "在制仓", "NEAR"), 0.0);
+        assert_eq!(bin_qty(&raw, "RM-A", "在制仓", "FAR"), 0.0);
+        assert_eq!(bin_qty(&raw, "BOX", "在制仓", ""), 0.0);
+        assert_eq!(bin_qty(&raw, "FG", "成品仓", "FG-LOT-1"), 60.0);
+        // 已完成不能取消/删除/再领料/再完工
+        assert!(cancel_work_order(&mut raw, &mut counters, &wo1).is_err());
+        assert!(delete_work_order(&mut raw, &wo1).unwrap_err().contains("只有未开工"));
+        assert!(transfer_material(&mut raw, &mut counters, &wo1,
+            &[(idx_of("RM-A"), 1.0)]).is_err());
+        assert!(finish_work_order(&mut raw, &mut counters, &wo1, 1.0, "", "").is_err());
+
+        // 无 BOM 工单：手工加需求 → 领料 → 分批完工 → 已完工不能取消只能关闭 → 关闭退料
+        add_wo_item(&mut raw, &wo2, "RM-B", 20.0, "原材料仓").unwrap();
+        assert!(add_wo_item(&mut raw, &wo2, "RM-B", 0.0, "").is_err());
+        transfer_material(&mut raw, &mut counters, &wo2, &[(0, 20.0)]).unwrap();
+        assert_eq!(bin_qty(&raw, "RM-B", "在制仓", ""), 20.0);
+        finish_work_order(&mut raw, &mut counters, &wo2, 5.0, "", "").unwrap();
+        assert_eq!(bin_qty(&raw, "RM-B", "在制仓", ""), 10.0, "完工一半耗一半");
+        assert!(cancel_work_order(&mut raw, &mut counters, &wo2)
+            .unwrap_err().contains("不能取消"));
+        close_work_order(&mut raw, &mut counters, &wo2).unwrap();
+        assert_eq!(s(&wo_of(&raw, &wo2), "status"), "Closed");
+        assert_eq!(bin_qty(&raw, "RM-B", "在制仓", ""), 0.0, "关闭退料回源仓");
+        assert_eq!(bin_qty(&raw, "RM-B", "原材料仓", ""), 490.0);
+        assert!(rows_of(&raw, "stock_entries").iter().any(|e|
+            s(e, "purpose") == "Material Return" && s(e, "work_order_id") == wo2
+            && s(e, "remarks").contains("关闭退料")));
+        let n = find_in(&raw, "notices", "id", &nid).unwrap().clone();
+        assert_eq!(notice_status(&raw, &n), "已完成");
+
+        // 多级展开生成 + 取消退料：FG 10 展开 SEMI→RM-B 30，RM-A 20，BOX 0.4
+        let nid2 = save_notice(&mut raw, &mut counters, None,
+            &ni("客户乙", vec![nl("FG", 10.0)])).unwrap();
+        let wo3 = generate_notice_wos(&mut raw, &mut counters, &nid2,
+            &[(0, String::new())], "原材料仓", "在制仓", "成品仓", true, false)
+            .unwrap()[0].clone();
+        assert!(wo_items_of(&wo_of(&raw, &wo3)).iter()
+            .all(|v| s(v, "item_code") != "SEMI"), "多级展开半成品不再出现");
+        assert_eq!(fnum(&wo_item(&raw, &wo3, "RM-B"), "required_qty"), 30.0);
+        assert_eq!(fnum(&wo_item(&raw, &wo3, "RM-A"), "required_qty"), 20.0);
+        let items3 = wo_items_of(&wo_of(&raw, &wo3));
+        let lines3: Vec<(usize, f64)> = items3.iter().enumerate()
+            .map(|(i, v)| (i, fnum(v, "required_qty"))).collect();
+        transfer_material(&mut raw, &mut counters, &wo3, &lines3).unwrap();
+        assert_eq!(bin_qty(&raw, "RM-A", "在制仓", "FAR"), 20.0);
+        cancel_work_order(&mut raw, &mut counters, &wo3).unwrap();
+        assert_eq!(s(&wo_of(&raw, &wo3), "status"), "Cancelled");
+        assert_eq!(bin_qty(&raw, "RM-A", "在制仓", "FAR"), 0.0, "取消退料回源仓");
+        assert_eq!(bin_qty(&raw, "RM-A", "原材料仓", "FAR"), 50.0);
+        assert_eq!(bin_qty(&raw, "RM-B", "原材料仓", ""), 490.0);
+        assert!(rows_of(&raw, "stock_entries").iter().any(|e|
+            s(e, "purpose") == "Material Return" && s(e, "work_order_id") == wo3
+            && s(e, "remarks").contains("取消退料")));
+        // 工单已取消后通知单可删（Go 口径）
+        delete_notice(&mut raw, &nid2).unwrap();
+        assert!(find_in(&raw, "notices", "id", &nid2).is_none());
+
+        // 直接消耗源仓：不领料、完工扣源仓；领料拦截
+        let nid3 = save_notice(&mut raw, &mut counters, None,
+            &ni("客户丙", vec![nl("FG", 10.0)])).unwrap();
+        let wo4 = generate_notice_wos(&mut raw, &mut counters, &nid3,
+            &[(0, fg_bom.clone())], "原材料仓", "在制仓", "成品仓", false, true)
+            .unwrap()[0].clone();
+        assert_eq!(s(&wo_of(&raw, &wo4), "bom_id"), fg_bom, "所选 BOM");
+        assert!(fbool(&wo_of(&raw, &wo4), "skip_transfer"));
+        assert!(transfer_material(&mut raw, &mut counters, &wo4, &[(0, 1.0)])
+            .unwrap_err().contains("直接消耗"));
+        finish_work_order(&mut raw, &mut counters, &wo4, 10.0, "FG-LOT-2", "").unwrap();
+        assert_eq!(s(&wo_of(&raw, &wo4), "status"), "Completed");
+        assert_eq!(bin_qty(&raw, "RM-A", "原材料仓", "FAR"), 30.0, "直接扣源仓 20");
+        assert_eq!(bin_qty(&raw, "SEMI", "在制仓", ""), 40.0, "SEMI 源仓即在制仓扣 10");
+        assert_eq!(bin_qty(&raw, "FG", "成品仓", "FG-LOT-2"), 10.0);
+
+        // 不引用 BOM 且不加物料直接完工；未开工可删、删后可重新生成
+        let nid4 = save_notice(&mut raw, &mut counters, None,
+            &ni("客户丁", vec![nl("FG", 3.0)])).unwrap();
+        let wo5 = generate_notice_wos(&mut raw, &mut counters, &nid4,
+            &[(0, "NONE".into())], "原材料仓", "在制仓", "成品仓", false, false)
+            .unwrap()[0].clone();
+        assert!(fbool(&wo_of(&raw, &wo5), "no_bom"));
+        delete_work_order(&mut raw, &wo5).unwrap();
+        let wo6 = generate_notice_wos(&mut raw, &mut counters, &nid4,
+            &[(0, "NONE".into())], "原材料仓", "在制仓", "成品仓", false, false)
+            .unwrap()[0].clone();
+        finish_work_order(&mut raw, &mut counters, &wo6, 3.0, "FG-LOT-3", "").unwrap();
+        assert_eq!(s(&wo_of(&raw, &wo6), "status"), "Completed");
+        assert_eq!(bin_qty(&raw, "FG", "成品仓", "FG-LOT-3"), 3.0);
+
+        // 过期拦截领料：RM-A 可用 FAR 30（过期 50 不算），需求 100 领料整单拒绝
+        let nid5 = save_notice(&mut raw, &mut counters, None,
+            &ni("客户戊", vec![nl("FG2", 1.0)])).unwrap();
+        let wo7 = generate_notice_wos(&mut raw, &mut counters, &nid5,
+            &[(0, String::new())], "原材料仓", "在制仓", "成品仓", false, false)
+            .unwrap()[0].clone();
+        add_wo_item(&mut raw, &wo7, "RM-A", 100.0, "原材料仓").unwrap();
+        let ledger_len = raw["ledger"].len();
+        let err = transfer_material(&mut raw, &mut counters, &wo7, &[(0, 100.0)])
+            .unwrap_err();
+        assert!(err.contains("库存不足") && err.contains("过期"), "{err}");
+        assert_eq!(raw["ledger"].len(), ledger_len, "领料失败不落半单");
+        assert_eq!(fnum(&wo_item(&raw, &wo7, "RM-A"), "transferred_qty"), 0.0);
+
+        // 台账对账：台账和 = 结存、最后 qty_after = 结存、无负库存、工单单据类型齐全
+        let bins = compute_bins(&raw);
+        let mut sums: HashMap<(String, String, String), f64> = HashMap::new();
+        let mut last_after: HashMap<(String, String, String), f64> = HashMap::new();
+        for e in &raw["ledger"] {
+            let k = (s(e, "item_code"), s(e, "warehouse"), s(e, "batch_no"));
+            *sums.entry(k.clone()).or_default() += fnum(e, "actual_qty");
+            last_after.insert(k, fnum(e, "qty_after_transaction"));
+        }
+        for (k, (q, _, _)) in &bins {
+            assert!((sums[k] - q).abs() < 1e-6, "台账和≠结存 {k:?}");
+            assert!((last_after[k] - q).abs() < 1e-6, "qty_after≠结存 {k:?}");
+            assert!(*q >= -1e-9, "负库存 {k:?}");
+        }
+        for purpose in ["Material Transfer for Manufacture", "Manufacture", "Material Return"] {
+            assert!(rows_of(&raw, "ledger").iter().any(|e| s(e, "purpose") == purpose
+                && !s(e, "work_order_id").is_empty()), "台账缺 {purpose}");
+        }
+    }
+
+    #[test]
+    fn wo_flow_db() {
+        // QD_ERP_DB 指向种子库副本：通知单→生成工单→领料→分批完工落库后重读核对，
+        // 之后 Go 版打开同一测试库应能读到通知单/工单/台账（见交付说明）。
+        let data = load_data();
+        assert!(data.error.is_empty(), "{}", data.error);
+        let mut raw = data.raw.clone();
+        let mut counters = data.counters.clone();
+        for (code, name, group, uom) in [
+            ("TEST-GPUI-WO-FG", "GPUI工单测试成品", "成品", "片"),
+            ("TEST-GPUI-WO-RM", "GPUI工单测试原料", "原材料", "kg"),
+        ] {
+            raw.entry("items".into()).or_default().push(serde_json::json!({
+                "code": code, "name": name, "group": group, "uom": uom,
+                "has_batch": true, "shelf_life_days": 365, "disabled": false,
+                "valuation_method": "Moving Average", "standard_rate": 0,
+                "created_at": now_str(), "modified_at": now_str()
+            }));
+        }
+        let bom_id = save_bom(&mut raw, None, None,
+            &bi("TEST-GPUI-WO-FG", "测试客户", true, vec![
+                bl("TEST-GPUI-WO-RM", 2.0, 0.0, "原材料仓", ""),
+            ])).unwrap();
+        finalize_bom(&mut raw, &bom_id).unwrap();
+        let mut receipt = line("TEST-GPUI-WO-RM", 100.0, "", "原材料仓", "TEST-GPUI-WO-LOT");
+        receipt.expiry_date = "2030-01-01".into();
+        create_stock_entry(&mut raw, &mut counters, "Material Receipt",
+            "GPUI v0.6.0 测试入库", &[receipt]).unwrap();
+        let nid = save_notice(&mut raw, &mut counters, None,
+            &ni("测试客户", vec![nl("TEST-GPUI-WO-FG", 10.0)])).unwrap();
+        let wo_id = generate_notice_wos(&mut raw, &mut counters, &nid, &[],
+            "原材料仓", "在制仓", "成品仓", false, false).unwrap()[0].clone();
+        transfer_material(&mut raw, &mut counters, &wo_id, &[(0, 20.0)]).unwrap();
+        finish_work_order(&mut raw, &mut counters, &wo_id, 4.0,
+            "TEST-GPUI-WO-FG-LOT", "").unwrap();
+        save_data(&data, &raw, &counters).expect("save");
+        let data2 = load_data();
+        let n = find_in(&data2.raw, "notices", "id", &nid).unwrap().clone();
+        assert_eq!(s(&notice_lines_of(&n)[0], "work_order_id"), wo_id);
+        let w = wo_of(&data2.raw, &wo_id);
+        assert_eq!(s(&w, "bom_id"), bom_id);
+        assert_eq!(fnum(&w, "produced_qty"), 4.0);
+        assert_eq!(s(&w, "status"), "In Process");
+        assert_eq!(fnum(&wo_item(&data2.raw, &wo_id, "TEST-GPUI-WO-RM"),
+            "transferred_qty"), 20.0);
+        assert_eq!(fnum(&wo_item(&data2.raw, &wo_id, "TEST-GPUI-WO-RM"),
+            "consumed_qty"), 8.0);
+        assert_eq!(bin_qty(&data2.raw, "TEST-GPUI-WO-RM", "在制仓", "TEST-GPUI-WO-LOT"), 12.0);
+        assert_eq!(bin_qty(&data2.raw, "TEST-GPUI-WO-FG", "成品仓", "TEST-GPUI-WO-FG-LOT"), 4.0);
+        assert!(delete_notice(&mut data2.raw.clone(), &nid).is_err(),
+            "已生成工单通知单删拦截（落库后）");
         let bak = db_path().parent().unwrap().join("backup")
             .join(format!("qd_erp_{}.db", today_str()));
         assert!(bak.exists(), "backup missing");
