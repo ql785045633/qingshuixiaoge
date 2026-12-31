@@ -1,4 +1,4 @@
-// v0.7.0 最后一批：表单模板编辑 / Excel 导出 / PDF 打印 / CSV 导入导出 /
+// v0.8.0 最后一批：表单模板编辑 / Excel 导出 / PDF 打印 / CSV 导入导出 /
 // 备份恢复清空演示 / 仪表台预警 / 预置补齐。口径权威 Go 版 main.go/index.html/xlsx.go。
 // 种子全量数据（物料/签名/设备）不进公开仓库：运行时从 exe/db 同目录
 // qd_erp_seed.db 读取补齐（交付 zip 内附），无种子文件时跳过并如实提示。
@@ -423,17 +423,72 @@ fn xlsx_cell(ref_: &str, style: i32, val: &str) -> String {
     }
 }
 fn xlsx_package(sheet: &str, styles: &str, workbook: &str) -> Vec<u8> {
+    xlsx_package_logo(sheet, styles, workbook, None)
+}
+/// logo 运行时从 exe/db 同目录 logo.png 读取（与种子库/字体同一口径）；
+/// logo 文件绝不进公开仓库，交付 zip 内附。缺失/非 PNG 返回 None 走文字抬头。
+pub(crate) fn logo_png_path() -> PathBuf {
+    db_path().with_file_name("logo.png")
+}
+fn read_logo_png() -> Option<Vec<u8>> {
+    let bytes = std::fs::read(logo_png_path()).ok()?;
+    if bytes.len() > 24 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n"
+        && &bytes[12..16] == b"IHDR" {
+        Some(bytes)
+    } else {
+        None
+    }
+}
+/// 带 logo 的 xlsx 打包（Go xlsx.go buildBOMXLSX 同结构）：sheet 须含
+/// <drawing r:id="rId1"/>，oneCellAnchor 锚 A1（A1:B3 合并区）。
+/// 注：Go 版 ext 为 582x120px 按 9525EMU/px 原样（6.06x1.25 英寸），
+/// 实测会压住标题与表头（LibreOffice 渲染）；这里按 PNG 实际比例把 ext
+/// 缩进 A1:B3 区（宽<=2.46in、高<=0.5in），结构与锚点仍同 Go 版。
+fn xlsx_package_logo(sheet: &str, styles: &str, workbook: &str,
+                     logo: Option<&[u8]>) -> Vec<u8> {
     let wb_rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/></Relationships>";
     let root_rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>";
-    let content_types = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/><Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/></Types>";
-    zip_store(&[
+    let mut content_types = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/>");
+    if logo.is_some() {
+        content_types.push_str("<Default Extension=\"png\" ContentType=\"image/png\"/>");
+    }
+    content_types.push_str(
+        "<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/><Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>");
+    if logo.is_some() {
+        content_types.push_str(
+            "<Override PartName=\"/xl/drawings/drawing1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.drawing+xml\"/>");
+    }
+    content_types.push_str("</Types>");
+    let mut files: Vec<(&str, &[u8])> = vec![
         ("[Content_Types].xml", content_types.as_bytes()),
         ("_rels/.rels", root_rels.as_bytes()),
         ("xl/workbook.xml", workbook.as_bytes()),
         ("xl/_rels/workbook.xml.rels", wb_rels.as_bytes()),
         ("xl/styles.xml", styles.as_bytes()),
         ("xl/worksheets/sheet1.xml", sheet.as_bytes()),
-    ])
+    ];
+    // drawing 部件同 Go 版（锚 A1:B3 区）；ext 按 PNG 比例缩进合并区
+    let sheet_rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing\" Target=\"../drawings/drawing1.xml\"/></Relationships>";
+    let (cx, cy) = match logo {
+        Some(png) if png.len() > 24 => {
+            let (pw, ph) = (be32(png, 16).unwrap_or(582).max(1) as f64,
+                            be32(png, 20).unwrap_or(120).max(1) as f64);
+            let scale = (2_250_000.0 / pw).min(457_200.0 / ph);
+            ((pw * scale) as u64, (ph * scale) as u64)
+        }
+        _ => (2_217_420, 457_200),
+    };
+    let drawing = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<xdr:wsDr xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><xdr:oneCellAnchor><xdr:from><xdr:col>0</xdr:col><xdr:colOff>39370</xdr:colOff><xdr:row>0</xdr:row><xdr:rowOff>39370</xdr:rowOff></xdr:from><xdr:ext cx=\"{cx}\" cy=\"{cy}\"/><xdr:pic><xdr:nvPicPr><xdr:cNvPr id=\"2\" name=\"logo\"/><xdr:cNvPicPr/></xdr:nvPicPr><xdr:blipFill><a:blip xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" r:embed=\"rId1\"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"{cx}\" cy=\"{cy}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic><xdr:clientData/></xdr:oneCellAnchor></xdr:wsDr>");
+    let draw_rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"../media/image1.png\"/></Relationships>";
+    if let Some(png) = logo {
+        files.push(("xl/worksheets/_rels/sheet1.xml.rels", sheet_rels.as_bytes()));
+        files.push(("xl/drawings/drawing1.xml", drawing.as_bytes()));
+        files.push(("xl/drawings/_rels/drawing1.xml.rels", draw_rels.as_bytes()));
+        files.push(("xl/media/image1.png", png));
+    }
+    zip_store(&files)
 }
 fn col_letter(i: usize) -> String {
     let mut n = i + 1;
@@ -466,9 +521,15 @@ fn tpl_heads(tpl: &Value, fallback: &[&str]) -> Vec<String> {
 
 /// BOM 导出 Excel（Go buildBOMXLSX）：母版标题18/右上8/正文10、子件序号、
 /// 分数用量、页脚表单编号、打印标题行第6行、只缩宽一页（备注列不溢页）。
-/// 模板栏目文字/列宽/标题/表单编号/页面大小/边距/行高同步；无 logo 图片
-/// （公开仓库无 logo 文件，纸面为文字抬头，导出左上留空同母版合并区）。
+/// 模板栏目文字/列宽/标题/表单编号/页面大小/边距/行高同步。logo 运行时读
+/// exe/db 同目录 logo.png 嵌入 drawing/media 锚 A1:B3（同 Go 版）；无
+/// logo.png 时 A1:B3 合并区回退文字抬头「荃鼎医疗」（同 PDF 纸面）。
 pub(crate) fn build_bom_xlsx(raw: &HashMap<String, Vec<Value>>, bom: &Value) -> Vec<u8> {
+    let logo = read_logo_png();
+    build_bom_xlsx_with_logo(raw, bom, logo.as_deref())
+}
+fn build_bom_xlsx_with_logo(raw: &HashMap<String, Vec<Value>>, bom: &Value,
+                            logo: Option<&[u8]>) -> Vec<u8> {
     let tpl = template_of(raw, "bom");
     let prod_name = find_in(raw, "items", "code", &s(bom, "item_code"))
         .map(|v| s(v, "name")).filter(|n| !n.is_empty())
@@ -504,7 +565,9 @@ pub(crate) fn build_bom_xlsx(raw: &HashMap<String, Vec<Value>>, bom: &Value) -> 
     }
     sh.push_str("</cols><sheetData>");
     sh.push_str(&format!("<row r=\"1\" ht=\"13\" customHeight=\"1\">{}{}{}{}{}</row>",
-        xlsx_cell("A1", 0, ""), xlsx_cell("B1", 0, ""),
+        // 有 logo 时 A1:B3 为图片区留空（同 Go 版）；无 logo 回退文字抬头
+        xlsx_cell("A1", 0, if logo.is_some() { "" } else { "荃鼎医疗" }),
+        xlsx_cell("B1", 0, ""),
         xlsx_cell("C1", 1, &s(&tpl, "title")),
         xlsx_cell("E1", 2, "文件编号 ："), xlsx_cell("F1", 3, &s(bom, "item_code"))));
     sh.push_str(&format!("<row r=\"2\" ht=\"13\" customHeight=\"1\">{}{}</row>",
@@ -548,6 +611,9 @@ pub(crate) fn build_bom_xlsx(raw: &HashMap<String, Vec<Value>>, bom: &Value) -> 
     sh.push_str(&page_xml);
     sh.push_str(&format!("<headerFooter><oddFooter>&amp;C第 &amp;P 页 / 共 &amp;N 页&amp;R表单编号：{}</oddFooter></headerFooter>",
                          xml_esc(&s(&tpl, "form_no"))));
+    if logo.is_some() {
+        sh.push_str("<drawing r:id=\"rId1\"/>");
+    }
     sh.push_str("</worksheet>");
     let styles = concat!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n",
@@ -579,7 +645,7 @@ pub(crate) fn build_bom_xlsx(raw: &HashMap<String, Vec<Value>>, bom: &Value) -> 
         "</cellXfs>",
         "<cellStyles count=\"1\"><cellStyle name=\"常规\" xfId=\"0\" builtinId=\"0\"/></cellStyles></styleSheet>");
     let workbook = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><definedNames><definedName name=\"_xlnm.Print_Titles\" localSheetId=\"0\">Sheet1!$6:$6</definedName></definedNames><sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>";
-    xlsx_package(&sh, styles, workbook)
+    xlsx_package_logo(&sh, styles, workbook, logo)
 }
 fn date_serial(date: &str) -> f64 {
     // Excel 序列号：1899-12-30 起天数
@@ -1314,10 +1380,10 @@ pub(crate) struct Alerts {
     pub wo_completed: usize,
     pub wo_other: usize,
 }
-/// 低库存（结存<最低）/ 临期批次 30 天内（含已过期，结存>0）/
+/// 低库存（结存<最低）/ 临期批次 90 天内（含已过期，结存>0，同 Go 仪表台）/
 /// 设备校准保养 30 天内黄、过期红（报废除外）/ 工单进度统计。
-/// 注：Go 仪表台临期为 90 天，本批按任务口径 30 天。
 pub(crate) fn dashboard_alerts(raw: &HashMap<String, Vec<Value>>, today: &str) -> Alerts {
+    let in90 = add_days(today, 90);
     let in30 = add_days(today, 30);
     let bins = bins_with_reserved(raw);
     let mut total: HashMap<String, f64> = HashMap::new();
@@ -1335,7 +1401,7 @@ pub(crate) fn dashboard_alerts(raw: &HashMap<String, Vec<Value>>, today: &str) -
         }
     }
     for (code, wh, batch, actual, _, _, expiry) in &bins {
-        if !batch.is_empty() && !expiry.is_empty() && expiry.as_str() <= in30.as_str()
+        if !batch.is_empty() && !expiry.is_empty() && expiry.as_str() <= in90.as_str()
             && *actual > 0.0 {
             let name = find_in(raw, "items", "code", code)
                 .map(|v| s(v, "name")).unwrap_or_default();
@@ -1369,11 +1435,67 @@ pub(crate) fn dashboard_alerts(raw: &HashMap<String, Vec<Value>>, today: &str) -
 }
 
 // ---------- 导出目录 / 打开文件 ----------
+// 导出目录可选：exe/db 同目录 qd_erp_settings.json 的 export_dir 字段记住
+// 用户选择（设置 UI 调 set_export_dir），无字段/空/读失败回默认 export/。
+// 相对路径按 exe/db 同目录解析，绝对路径原样用。
+pub(crate) fn settings_path() -> PathBuf {
+    db_path().with_file_name("qd_erp_settings.json")
+}
+fn read_settings_from(path: &std::path::Path) -> serde_json::Map<String, Value> {
+    std::fs::read_to_string(path).ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
+/// settings 里配置的导出目录（未配置 None）；相对路径已按 exe/db 目录解析。
+pub(crate) fn configured_export_dir() -> Option<PathBuf> {
+    let base = db_path().parent().map(|d| d.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    configured_export_dir_from(&settings_path(), &base)
+}
+fn configured_export_dir_from(settings: &std::path::Path, base: &std::path::Path)
+    -> Option<PathBuf> {
+    let raw = read_settings_from(settings).get("export_dir")?
+        .as_str()?.trim().to_string();
+    if raw.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(&raw);
+    if p.is_absolute() {
+        Some(p)
+    } else {
+        Some(base.join(&p))
+    }
+}
 pub(crate) fn export_dir() -> PathBuf {
-    let dir = db_path().parent().map(|p| p.join("export"))
-        .unwrap_or_else(|| PathBuf::from("export"));
+    let dir = configured_export_dir().unwrap_or_else(|| {
+        db_path().parent().map(|p| p.join("export"))
+            .unwrap_or_else(|| PathBuf::from("export"))
+    });
     let _ = std::fs::create_dir_all(&dir);
     dir
+}
+/// 记住导出目录选择：写 qd_erp_settings.json 的 export_dir（保留其它字段），
+/// 并建目录。传空路径 = 清除配置恢复默认 export/。返回生效目录。
+pub(crate) fn set_export_dir(path: &std::path::Path) -> Result<PathBuf, String> {
+    set_export_dir_at(&settings_path(), path)?;
+    Ok(export_dir())
+}
+fn set_export_dir_at(settings_file: &std::path::Path, path: &std::path::Path)
+    -> Result<(), String> {
+    let mut settings = read_settings_from(settings_file);
+    if path.as_os_str().is_empty() {
+        settings.remove("export_dir");
+    } else {
+        std::fs::create_dir_all(path)
+            .map_err(|e| format!("创建导出目录 {} 失败：{e}", path.display()))?;
+        settings.insert("export_dir".into(),
+                        Value::String(path.display().to_string()));
+    }
+    let text = serde_json::to_string_pretty(&Value::Object(settings))
+        .map_err(|e| format!("序列化设置失败：{e}"))?;
+    std::fs::write(settings_file, text)
+        .map_err(|e| format!("写入 {} 失败：{e}", settings_file.display()))
 }
 pub(crate) fn write_export_file(name: &str, data: &[u8]) -> Result<PathBuf, String> {
     let safe: String = name.chars().map(|c| {
@@ -1402,8 +1524,10 @@ pub(crate) fn open_system(path: &std::path::Path) {
 // ---------- PDF 打印（手写 PDF：运行时嵌入鸿蒙/微软雅黑 TTF/TTC，缺失回退 STSong） ----------
 // 方案：导出 PDF 到 export/ 并调用系统默认阅读器打开，在阅读器里打印（纸张/边距
 // 已按模板写入 PDF 页面）。字体优先 exe/db 同目录 harmony.ttf（鸿蒙），其次
-// Windows 系统微软雅黑 msyh.ttc/ttf、宋体 simsun.ttc，整字体嵌入不子集化，
-// 字形不变形；都找不到时用 PDF 标准 CID 字体 STSong-Light（阅读器替代宋体）。
+// Windows 系统微软雅黑 msyh.ttc/ttf、宋体 simsun.ttc，只嵌入用字子集
+// （subset_font 重映射 glyph，CIDFontType2+ToUnicode 文本可提取，导出
+// 通常 <500KB；子集失败回退整字体）；都找不到时用 PDF 标准 CID 字体
+// STSong-Light（阅读器替代宋体）。
 pub(crate) struct PdfFont {
     name: String,
     data: Vec<u8>,
@@ -1591,6 +1715,15 @@ enum PdfOp {
     Text { x: f64, y: f64, size: f64, bold: bool, text: String },
     Line { x1: f64, y1: f64, x2: f64, y2: f64, w: f64 },
     Rect { x: f64, y: f64, w: f64, h: f64, fill: Option<(f64, f64, f64)> },
+    /// 单张嵌入图（BOM logo，/Im1），x/y 为左上角（页面坐标 y 向下），w/h 为 pt。
+    Image { x: f64, y: f64, w: f64, h: f64 },
+}
+/// 解码后的 RGB 图 + 可选 alpha（SMask），供 PDF Image XObject。
+struct PdfImage {
+    w: u32,
+    h: u32,
+    rgb: Vec<u8>,
+    alpha: Option<Vec<u8>>,
 }
 #[derive(Clone)]
 struct PdfPage {
@@ -1735,8 +1868,689 @@ fn pdf_table(pages: &mut Vec<PdfPage>, geom: &PageGeom, font: Option<&PdfFont>,
     }
     y
 }
-fn pdf_serialize(pages: &[PdfPage], font: Option<&PdfFont>) -> Vec<u8> {
-    // 收集用字
+// ---------- zlib/deflate（自写，零依赖）：压缩字体/图片流，解 PNG IDAT ----------
+fn adler32(data: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for chunk in data.chunks(5552) {
+        for &x in chunk {
+            a += x as u32;
+            b += a;
+        }
+        a %= 65521;
+        b %= 65521;
+    }
+    (b << 16) | a
+}
+struct BitWriter {
+    out: Vec<u8>,
+    acc: u32,
+    nbits: u32,
+}
+impl BitWriter {
+    fn new() -> Self { BitWriter { out: Vec::new(), acc: 0, nbits: 0 } }
+    fn bits(&mut self, val: u32, n: u32) {
+        self.acc |= val << self.nbits;
+        self.nbits += n;
+        while self.nbits >= 8 {
+            self.out.push((self.acc & 0xFF) as u8);
+            self.acc >>= 8;
+            self.nbits -= 8;
+        }
+    }
+    /// Huffman 码按高位先行写入（与普通字段低位先行相反），故先位反转。
+    fn huff(&mut self, code: u32, n: u32) {
+        self.bits(code.reverse_bits() >> (32 - n), n);
+    }
+    fn finish(mut self) -> Vec<u8> {
+        if self.nbits > 0 {
+            self.out.push((self.acc & 0xFF) as u8);
+        }
+        self.out
+    }
+}
+const LEN_BASE: [usize; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19,
+    23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+const LEN_EXTRA: [u32; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+    3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+const DIST_BASE: [usize; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65,
+    97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145,
+    8193, 12289, 16385, 24577];
+const DIST_EXTRA: [u32; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6,
+    6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+fn fixed_lit_code(sym: usize) -> (u32, u32) {
+    // RFC1951 固定码长：0-143:8, 144-255:9, 256-279:7, 280-287:8
+    match sym {
+        0..=143 => (0x30 + sym as u32, 8),
+        144..=255 => (0x190 + (sym - 144) as u32, 9),
+        256..=279 => ((sym - 256) as u32, 7),
+        _ => (0xC0 + (sym - 280) as u32, 8),
+    }
+}
+/// zlib 压缩：单固定 Huffman 块 + LZ77 哈希链贪心匹配（够字体/图片流用）。
+fn zlib_compress(data: &[u8]) -> Vec<u8> {
+    let mut bw = BitWriter::new();
+    bw.bits(0b011, 3); // BFINAL=1, BTYPE=01（低位先行）
+    let n = data.len();
+    const HASH_BITS: u32 = 15;
+    let hash = |i: usize| -> usize {
+        let v = (data[i] as u32) << 16 | (data[i + 1] as u32) << 8
+            | data[i + 2] as u32;
+        ((v.wrapping_mul(0x9E3779B1)) >> (32 - HASH_BITS)) as usize
+    };
+    let mut head = vec![usize::MAX; 1 << HASH_BITS];
+    let mut prev = vec![usize::MAX; n];
+    let insert = |head: &mut Vec<usize>, prev: &mut Vec<usize>, i: usize| {
+        if i + 2 < n {
+            let h = hash(i);
+            prev[i] = head[h];
+            head[h] = i;
+        }
+    };
+    let mut i = 0usize;
+    while i < n {
+        let (mut best_len, mut best_dist) = (0usize, 0usize);
+        if i + 2 < n {
+            let mut cand = head[hash(i)];
+            let mut chain = 0;
+            while cand != usize::MAX && i - cand <= 32768 && chain < 64 {
+                let max_len = (n - i).min(258);
+                let mut len = 0;
+                while len < max_len && data[cand + len] == data[i + len] {
+                    len += 1;
+                }
+                if len >= 3 && len > best_len {
+                    best_len = len;
+                    best_dist = i - cand;
+                    if len >= 258 {
+                        break;
+                    }
+                }
+                cand = prev[cand];
+                chain += 1;
+            }
+        }
+        if best_len >= 3 {
+            let li = LEN_BASE.iter().rposition(|b| *b <= best_len).unwrap();
+            let (code, bits) = fixed_lit_code(257 + li);
+            bw.huff(code, bits);
+            if LEN_EXTRA[li] > 0 {
+                bw.bits((best_len - LEN_BASE[li]) as u32, LEN_EXTRA[li]);
+            }
+            let di = DIST_BASE.iter().rposition(|b| *b <= best_dist).unwrap();
+            bw.huff(di as u32, 5);
+            if DIST_EXTRA[di] > 0 {
+                bw.bits((best_dist - DIST_BASE[di]) as u32, DIST_EXTRA[di]);
+            }
+            for j in i..i + best_len {
+                insert(&mut head, &mut prev, j);
+            }
+            i += best_len;
+        } else {
+            let (code, bits) = fixed_lit_code(data[i] as usize);
+            bw.huff(code, bits);
+            insert(&mut head, &mut prev, i);
+            i += 1;
+        }
+    }
+    let (code, bits) = fixed_lit_code(256);
+    bw.huff(code, bits);
+    let mut out = vec![0x78u8, 0x9C];
+    out.extend_from_slice(&bw.finish());
+    out.extend_from_slice(&adler32(data).to_be_bytes());
+    out
+}
+struct BitReader<'a> {
+    data: &'a [u8],
+    pos: usize, // 位位置
+}
+impl BitReader<'_> {
+    fn bits(&mut self, n: u32) -> Option<u32> {
+        let mut v = 0u32;
+        for k in 0..n {
+            let byte = *self.data.get(self.pos / 8)?;
+            let bit = (byte >> (self.pos % 8)) & 1;
+            v |= (bit as u32) << k;
+            self.pos += 1;
+        }
+        Some(v)
+    }
+    fn align_byte(&mut self) {
+        self.pos = (self.pos + 7) / 8 * 8;
+    }
+}
+struct Huffman {
+    map: HashMap<(u32, u32), u16>, // (码长, 码) -> 符号
+    max_len: u32,
+}
+impl Huffman {
+    fn new(lengths: &[u8]) -> Option<Huffman> {
+        let max_len = *lengths.iter().max()? as u32;
+        if max_len == 0 || max_len > 15 {
+            return None;
+        }
+        let mut bl_count = [0u32; 16];
+        for &l in lengths {
+            if l > 0 {
+                bl_count[l as usize] += 1;
+            }
+        }
+        let mut next_code = [0u32; 16];
+        let mut code = 0u32;
+        for bits in 1..16 {
+            code = (code + bl_count[bits - 1]) << 1;
+            next_code[bits] = code;
+        }
+        let mut map = HashMap::new();
+        for (sym, &l) in lengths.iter().enumerate() {
+            if l > 0 {
+                let c = next_code[l as usize];
+                next_code[l as usize] += 1;
+                map.insert((l as u32, c), sym as u16);
+            }
+        }
+        Some(Huffman { map, max_len })
+    }
+    fn decode(&self, br: &mut BitReader) -> Option<u16> {
+        let (mut code, mut len) = (0u32, 0u32);
+        loop {
+            code = (code << 1) | br.bits(1)?;
+            len += 1;
+            if let Some(s) = self.map.get(&(len, code)) {
+                return Some(*s);
+            }
+            if len >= self.max_len {
+                return None;
+            }
+        }
+    }
+}
+/// zlib 解压（PNG IDAT 用）；校验头方法位，不验 adler（PNG 另有 chunk CRC）。
+fn zlib_decompress(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 2 || data[0] & 0x0F != 8 {
+        return None;
+    }
+    let mut br = BitReader { data: &data[2..], pos: 0 };
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        let bfinal = br.bits(1)?;
+        match br.bits(2)? {
+            0 => {
+                br.align_byte();
+                let len = br.bits(16)? as usize;
+                let _nlen = br.bits(16)?;
+                for _ in 0..len {
+                    out.push(br.bits(8)? as u8);
+                }
+            }
+            btype @ (1 | 2) => {
+                let (lit, dist) = if btype == 1 {
+                    let mut ll = [8u8; 288];
+                    for x in &mut ll[144..256] { *x = 9; }
+                    for x in &mut ll[256..280] { *x = 7; }
+                    (Huffman::new(&ll)?, Huffman::new(&[5u8; 30])?)
+                } else {
+                    let hlit = br.bits(5)? as usize + 257;
+                    let hdist = br.bits(5)? as usize + 1;
+                    let hclen = br.bits(4)? as usize + 4;
+                    const ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10,
+                        5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+                    let mut cl = [0u8; 19];
+                    for &idx in ORDER.iter().take(hclen) {
+                        cl[idx] = br.bits(3)? as u8;
+                    }
+                    let clh = Huffman::new(&cl)?;
+                    let mut lengths = vec![0u8; hlit + hdist];
+                    let mut i = 0;
+                    while i < lengths.len() {
+                        match clh.decode(&mut br)? {
+                            s @ 0..=15 => {
+                                lengths[i] = s as u8;
+                                i += 1;
+                            }
+                            16 => {
+                                if i == 0 {
+                                    return None;
+                                }
+                                let prev = lengths[i - 1];
+                                let rep = 3 + br.bits(2)? as usize;
+                                for _ in 0..rep {
+                                    *lengths.get_mut(i)? = prev;
+                                    i += 1;
+                                }
+                            }
+                            17 => i += 3 + br.bits(3)? as usize,
+                            18 => i += 11 + br.bits(7)? as usize,
+                            _ => return None,
+                        }
+                    }
+                    if i > lengths.len() {
+                        return None;
+                    }
+                    (Huffman::new(&lengths[..hlit])?,
+                     Huffman::new(&lengths[hlit..])?)
+                };
+                loop {
+                    match lit.decode(&mut br)? {
+                        s @ 0..=255 => out.push(s as u8),
+                        256 => break,
+                        s @ 257..=285 => {
+                            let li = (s - 257) as usize;
+                            let len = LEN_BASE[li]
+                                + br.bits(LEN_EXTRA[li])? as usize;
+                            let di = dist.decode(&mut br)? as usize;
+                            if di >= 30 {
+                                return None;
+                            }
+                            let d = DIST_BASE[di]
+                                + br.bits(DIST_EXTRA[di])? as usize;
+                            if d > out.len() {
+                                return None;
+                            }
+                            let start = out.len() - d;
+                            for k in 0..len {
+                                let b = out[start + k];
+                                out.push(b);
+                            }
+                        }
+                        _ => return None,
+                    }
+                    if out.len() > 64 * 1024 * 1024 {
+                        return None;
+                    }
+                }
+            }
+            _ => return None,
+        }
+        if bfinal == 1 {
+            break;
+        }
+    }
+    Some(out)
+}
+/// PNG 解码（8/16 位、灰/灰A/RGB/RGBA/调色板、非隔行）-> RGB + 可选 alpha。
+/// 不支持的格式返回 None，调用方回退文字抬头，绝不让导出失败。
+fn decode_png(bytes: &[u8]) -> Option<PdfImage> {
+    if bytes.len() < 8 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
+        return None;
+    }
+    let (mut w, mut h, mut depth, mut ctype, mut interlace) = (0u32, 0u32, 0u8, 0u8, 0u8);
+    let mut palette: Vec<u8> = Vec::new();
+    let mut trns: Vec<u8> = Vec::new();
+    let mut idat: Vec<u8> = Vec::new();
+    let mut pos = 8usize;
+    while pos + 12 <= bytes.len() {
+        let len = be32(bytes, pos)? as usize;
+        let tag = bytes.get(pos + 4..pos + 8)?;
+        let data = bytes.get(pos + 8..pos + 8 + len)?;
+        match tag {
+            b"IHDR" => {
+                w = be32(data, 0)?;
+                h = be32(data, 4)?;
+                depth = *data.get(8)?;
+                ctype = *data.get(9)?;
+                interlace = *data.get(12)?;
+            }
+            b"PLTE" => palette = data.to_vec(),
+            b"tRNS" => trns = data.to_vec(),
+            b"IDAT" => idat.extend_from_slice(data),
+            b"IEND" => break,
+            _ => {}
+        }
+        pos += 12 + len;
+    }
+    let channels: usize = match ctype {
+        0 => 1, 2 => 3, 3 => 1, 4 => 2, 6 => 4, _ => return None,
+    };
+    if w == 0 || h == 0 || (w as u64) * (h as u64) > 16_000_000
+        || interlace != 0 || !(depth == 8 || depth == 16)
+        || (ctype == 3 && depth != 8) {
+        return None;
+    }
+    let bps = (depth / 8) as usize; // 每样本字节
+    let bpp = channels * bps; // 过滤器像素字节距
+    let stride = w as usize * bpp;
+    let raw = zlib_decompress(&idat)?;
+    if raw.len() < (stride + 1) * h as usize {
+        return None;
+    }
+    // 去过滤（Sub/Up/Average/Paeth）
+    let mut img = vec![0u8; stride * h as usize];
+    for y in 0..h as usize {
+        let filter = raw[y * (stride + 1)];
+        let row = &raw[y * (stride + 1) + 1..(y + 1) * (stride + 1)];
+        for x in 0..stride {
+            let a = if x >= bpp { img[y * stride + x - bpp] } else { 0 };
+            let b = if y > 0 { img[(y - 1) * stride + x] } else { 0 };
+            let c = if x >= bpp && y > 0 {
+                img[(y - 1) * stride + x - bpp]
+            } else {
+                0
+            };
+            let pred = match filter {
+                0 => 0,
+                1 => a,
+                2 => b,
+                3 => ((a as u16 + b as u16) / 2) as u8,
+                4 => {
+                    let p = a as i32 + b as i32 - c as i32;
+                    let (pa, pb, pc) = ((p - a as i32).abs(),
+                                        (p - b as i32).abs(),
+                                        (p - c as i32).abs());
+                    if pa <= pb && pa <= pc { a }
+                    else if pb <= pc { b } else { c }
+                }
+                _ => return None,
+            };
+            img[y * stride + x] = row[x].wrapping_add(pred);
+        }
+    }
+    // 样本取高字节（16 位）后转 RGB/alpha
+    let sample = |px: usize, ch: usize| -> u8 { img[px * bpp + ch * bps] };
+    let npix = (w * h) as usize;
+    let mut rgb = vec![0u8; npix * 3];
+    let mut alpha = vec![255u8; npix];
+    let mut has_alpha = false;
+    for px in 0..npix {
+        let (r, g, b, a) = match ctype {
+            0 => { let v = sample(px, 0); (v, v, v, 255) }
+            2 => (sample(px, 0), sample(px, 1), sample(px, 2), 255),
+            3 => {
+                let idx = sample(px, 0) as usize;
+                let p = palette.get(idx * 3..idx * 3 + 3)?;
+                (p[0], p[1], p[2], trns.get(idx).copied().unwrap_or(255))
+            }
+            4 => { let v = sample(px, 0); (v, v, v, sample(px, 1)) }
+            _ => (sample(px, 0), sample(px, 1), sample(px, 2), sample(px, 3)),
+        };
+        rgb[px * 3..px * 3 + 3].copy_from_slice(&[r, g, b]);
+        alpha[px] = a;
+        if a != 255 {
+            has_alpha = true;
+        }
+    }
+    Some(PdfImage { w, h, rgb, alpha: if has_alpha { Some(alpha) } else { None } })
+}
+/// TrueType 子集化：只保留用到的 glyph（+ .notdef + composite 依赖闭包），
+/// glyph 重映射为紧凑新 id，重建 glyf/loca/head/hhea/maxp/hmtx/cmap(format12)/
+/// post(3.0)/name，OS/2 与 hinting 表（prep/fpgm/cvt /gasp）原样带入，
+/// GSUB/GPOS/GDEF/DSIG/竖排表丢弃。返回 (子集字体, 旧gid->新gid)。
+/// 任一步解析不一致返回 None，调用方回退整字体嵌入，导出永不因它失败。
+fn subset_font(f: &PdfFont, used: &[(u16, u32)])
+    -> Option<(Vec<u8>, HashMap<u16, u16>)> {
+    let bytes = &f.data; // parse_pdf_font 已抽成单 TTF（base=0）
+    if be32(bytes, 0)? != 0x00010000 && &bytes[0..4] != b"true" {
+        return None;
+    }
+    let num_tables = be16(bytes, 4)? as usize;
+    let mut tables: HashMap<String, (usize, usize)> = HashMap::new();
+    for i in 0..num_tables {
+        let o = 12 + i * 16;
+        let tag = String::from_utf8_lossy(bytes.get(o..o + 4)?).to_string();
+        tables.insert(tag, (be32(bytes, o + 8)? as usize,
+                            be32(bytes, o + 12)? as usize));
+    }
+    let table = |tag: &str| -> Option<&[u8]> {
+        let (o, l) = tables.get(tag)?;
+        bytes.get(*o..*o + *l)
+    };
+    let head = table("head")?;
+    let hhea = table("hhea")?;
+    let maxp = table("maxp")?;
+    let hmtx = table("hmtx")?;
+    let glyf = table("glyf")?;
+    let loca = table("loca")?;
+    if head.len() < 54 || hhea.len() < 36 || maxp.len() < 6 {
+        return None;
+    }
+    let num_glyphs = be16(maxp, 4)? as usize;
+    let num_h = be16(hhea, 34)? as usize;
+    if num_glyphs == 0 || num_h == 0 || num_h > num_glyphs {
+        return None;
+    }
+    let loc_format = bei16(head, 50)?;
+    let mut offsets: Vec<usize> = Vec::with_capacity(num_glyphs + 1);
+    for i in 0..=num_glyphs {
+        let off = match loc_format {
+            0 => be16(loca, i * 2)? as usize * 2,
+            1 => be32(loca, i * 4)? as usize,
+            _ => return None,
+        };
+        if off > glyf.len() {
+            return None;
+        }
+        offsets.push(off);
+    }
+    let glyph = |gid: u16| -> Option<&[u8]> {
+        let i = gid as usize;
+        if i >= num_glyphs || offsets[i] > offsets[i + 1] {
+            return None;
+        }
+        glyf.get(offsets[i]..offsets[i + 1])
+    };
+    // composite 组件定位：返回 (组件gid 在 glyph 内的偏移, 组件gid)
+    let components = |g: &[u8]| -> Option<Vec<(usize, u16)>> {
+        if g.len() < 10 || bei16(g, 0)? >= 0 {
+            return Some(Vec::new());
+        }
+        let mut out = Vec::new();
+        let mut p = 10usize;
+        loop {
+            let flags = be16(g, p)?;
+            let comp = be16(g, p + 2)?;
+            out.push((p + 2, comp));
+            p += 4;
+            p += if flags & 0x0001 != 0 { 4 } else { 2 }; // 参数
+            if flags & 0x0008 != 0 {
+                p += 2; // scale
+            } else if flags & 0x0040 != 0 {
+                p += 4; // x/y scale
+            } else if flags & 0x0080 != 0 {
+                p += 8; // 2x2
+            }
+            if flags & 0x0020 == 0 {
+                break; // 无 MORE_COMPONENTS
+            }
+            if p > g.len() {
+                return None;
+            }
+        }
+        Some(out)
+    };
+    // 闭包：用字 + .notdef + composite 依赖（递归）
+    let mut keep: HashSet<u16> = HashSet::new();
+    let mut stack: Vec<u16> = vec![0];
+    stack.extend(used.iter().map(|(g, _)| *g));
+    while let Some(gid) = stack.pop() {
+        if (gid as usize) >= num_glyphs {
+            return None;
+        }
+        if keep.insert(gid) {
+            for (_, comp) in components(glyph(gid)?)? {
+                stack.push(comp);
+            }
+        }
+    }
+    let mut old_ids: Vec<u16> = keep.into_iter().collect();
+    old_ids.sort_unstable();
+    let remap: HashMap<u16, u16> = old_ids.iter().enumerate()
+        .map(|(new, old)| (*old, new as u16)).collect();
+    let n = old_ids.len();
+    // glyf + loca（长格式，每 glyph 4 字节对齐；composite 组件 gid 改新 id）
+    let mut new_glyf: Vec<u8> = Vec::new();
+    let mut new_loca: Vec<u8> = Vec::new();
+    for old in &old_ids {
+        new_loca.extend_from_slice(&(new_glyf.len() as u32).to_be_bytes());
+        let mut g = glyph(*old)?.to_vec();
+        for (off, comp) in components(&g)? {
+            let new_comp = *remap.get(&comp)?;
+            g[off..off + 2].copy_from_slice(&new_comp.to_be_bytes());
+        }
+        new_glyf.extend_from_slice(&g);
+        while new_glyf.len() % 4 != 0 {
+            new_glyf.push(0);
+        }
+    }
+    new_loca.extend_from_slice(&(new_glyf.len() as u32).to_be_bytes());
+    // hmtx：全部 glyph 全度量（advance + lsb），hhea.numberOfHMetrics=n
+    let advance = |gid: u16| -> Option<u16> {
+        let i = (gid as usize).min(num_h - 1);
+        be16(hmtx, i * 4)
+    };
+    let lsb = |gid: u16| -> Option<i16> {
+        let i = gid as usize;
+        if i < num_h {
+            bei16(hmtx, i * 4 + 2)
+        } else {
+            bei16(hmtx, num_h * 4 + (i - num_h) * 2)
+        }
+    };
+    let mut new_hmtx: Vec<u8> = Vec::new();
+    let mut max_adv = 0u16;
+    for old in &old_ids {
+        let adv = advance(*old)?;
+        max_adv = max_adv.max(adv);
+        new_hmtx.extend_from_slice(&adv.to_be_bytes());
+        new_hmtx.extend_from_slice(&lsb(*old)?.to_be_bytes());
+    }
+    // cmap format12：码点 -> 新 gid，连续段合并
+    let mut pairs: Vec<(u32, u16)> = used.iter()
+        .filter_map(|(g, cp)| remap.get(g).map(|ng| (*cp, *ng)))
+        .collect();
+    pairs.sort_unstable();
+    pairs.dedup();
+    let mut groups: Vec<(u32, u32, u32)> = Vec::new(); // start,end,startGid
+    for (cp, ng) in pairs {
+        match groups.last_mut() {
+            Some((start, end, sg)) if cp == *end + 1
+                && ng as u32 == *sg + (cp - *start) => {
+                *end = cp;
+            }
+            _ => groups.push((cp, cp, ng as u32)),
+        }
+    }
+    let mut cmap: Vec<u8> = Vec::new();
+    cmap.extend_from_slice(&0u16.to_be_bytes()); // version
+    cmap.extend_from_slice(&2u16.to_be_bytes()); // numTables
+    for (platform, encoding) in [(0u16, 4u16), (3, 10)] {
+        cmap.extend_from_slice(&platform.to_be_bytes());
+        cmap.extend_from_slice(&encoding.to_be_bytes());
+        cmap.extend_from_slice(&20u32.to_be_bytes()); // 子表偏移
+    }
+    cmap.extend_from_slice(&12u16.to_be_bytes()); // format
+    cmap.extend_from_slice(&0u16.to_be_bytes()); // reserved
+    cmap.extend_from_slice(&((16 + groups.len() * 12) as u32).to_be_bytes());
+    cmap.extend_from_slice(&0u32.to_be_bytes()); // language
+    cmap.extend_from_slice(&(groups.len() as u32).to_be_bytes());
+    for (start, end, sg) in &groups {
+        cmap.extend_from_slice(&start.to_be_bytes());
+        cmap.extend_from_slice(&end.to_be_bytes());
+        cmap.extend_from_slice(&sg.to_be_bytes());
+    }
+    // head/hhea/maxp 拷贝改字段
+    let mut new_head = head[..54].to_vec();
+    new_head[8..12].copy_from_slice(&[0, 0, 0, 0]); // checkSumAdjustment 后填
+    new_head[50..52].copy_from_slice(&1i16.to_be_bytes()); // loca 长格式
+    let mut new_hhea = hhea[..36].to_vec();
+    new_hhea[10..12].copy_from_slice(&max_adv.to_be_bytes());
+    new_hhea[34..36].copy_from_slice(&(n as u16).to_be_bytes());
+    let mut new_maxp = if maxp.len() >= 32 {
+        maxp[..32].to_vec()
+    } else {
+        let mut m = vec![0u8; 32];
+        m[0..4].copy_from_slice(&0x00010000u32.to_be_bytes());
+        m[14..16].copy_from_slice(&1u16.to_be_bytes()); // maxZones
+        m
+    };
+    new_maxp[4..6].copy_from_slice(&(n as u16).to_be_bytes());
+    // post 3.0（无 glyph 名）+ 最小 name 表
+    let mut post = vec![0u8; 32];
+    post[0..4].copy_from_slice(&0x00030000u32.to_be_bytes());
+    if let Some(old_post) = table("post") {
+        if old_post.len() >= 16 {
+            post[4..16].copy_from_slice(&old_post[4..16]); // italic/underline/fixed
+        }
+    }
+    let name = {
+        let strs: [(u16, &str); 4] = [(1, &f.name), (2, "Regular"),
+                                      (4, &f.name), (6, &f.name)];
+        let mut storage: Vec<u8> = Vec::new();
+        let mut records: Vec<u8> = Vec::new();
+        for (id, text) in strs {
+            let utf16: Vec<u8> = text.encode_utf16()
+                .flat_map(|u| u.to_be_bytes()).collect();
+            for v in [3u16, 1, 0x409, id, utf16.len() as u16,
+                      storage.len() as u16] {
+                records.extend_from_slice(&v.to_be_bytes());
+            }
+            storage.extend_from_slice(&utf16);
+        }
+        let mut out: Vec<u8> = Vec::new();
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&4u16.to_be_bytes());
+        out.extend_from_slice(&((6 + records.len()) as u16).to_be_bytes());
+        out.extend_from_slice(&records);
+        out.extend_from_slice(&storage);
+        out
+    };
+    let mut out_tables: Vec<(&str, Vec<u8>)> = vec![
+        ("cmap", cmap), ("glyf", new_glyf), ("head", new_head),
+        ("hhea", new_hhea), ("hmtx", new_hmtx), ("loca", new_loca),
+        ("maxp", new_maxp), ("name", name), ("post", post),
+    ];
+    for tag in ["OS/2", "cvt ", "fpgm", "prep", "gasp"] {
+        if let Some(t) = table(tag) {
+            out_tables.push((tag, t.to_vec()));
+        }
+    }
+    out_tables.sort_by_key(|(tag, _)| *tag);
+    // 组装 sfnt：目录 + 4 对齐表体 + 校验和 + checkSumAdjustment
+    let checksum = |data: &[u8]| -> u32 {
+        let mut sum = 0u32;
+        for chunk in data.chunks(4) {
+            let mut word = [0u8; 4];
+            word[..chunk.len()].copy_from_slice(chunk);
+            sum = sum.wrapping_add(u32::from_be_bytes(word));
+        }
+        sum
+    };
+    let nt = out_tables.len();
+    let entry_selector = (usize::BITS - nt.leading_zeros() - 1) as u16;
+    let search_range = 16u16 << entry_selector;
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(&0x00010000u32.to_be_bytes());
+    out.extend_from_slice(&(nt as u16).to_be_bytes());
+    out.extend_from_slice(&search_range.to_be_bytes());
+    out.extend_from_slice(&entry_selector.to_be_bytes());
+    out.extend_from_slice(&(16 * nt as u16 - search_range).to_be_bytes());
+    let dir_len = 12 + nt * 16;
+    out.resize(dir_len, 0);
+    let mut head_dir_pos = 0usize;
+    let mut head_off = 0usize;
+    for (i, (tag, data)) in out_tables.iter().enumerate() {
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+        let off = out.len();
+        if *tag == "head" {
+            head_dir_pos = 12 + i * 16;
+            head_off = off;
+        }
+        out.extend_from_slice(data);
+        let d = 12 + i * 16;
+        out[d..d + 4].copy_from_slice(tag.as_bytes());
+        out[d + 4..d + 8].copy_from_slice(&checksum(data).to_be_bytes());
+        out[d + 8..d + 12].copy_from_slice(&(off as u32).to_be_bytes());
+        out[d + 12..d + 16].copy_from_slice(&(data.len() as u32).to_be_bytes());
+    }
+    let _ = head_dir_pos;
+    let adjustment = 0xB1B0AFBAu32.wrapping_sub(checksum(&out));
+    out[head_off + 8..head_off + 12]
+        .copy_from_slice(&adjustment.to_be_bytes());
+    Some((out, remap))
+}
+fn pdf_serialize(pages: &[PdfPage], font: Option<&PdfFont>,
+                 image: Option<&PdfImage>) -> Vec<u8> {
+    // 收集用字（旧 gid, 码点）
     let mut used: Vec<(u16, u32)> = Vec::new();
     if let Some(f) = font {
         let mut seen: HashSet<u16> = HashSet::new();
@@ -1755,10 +2569,23 @@ fn pdf_serialize(pages: &[PdfPage], font: Option<&PdfFont>) -> Vec<u8> {
         }
         used.sort();
     }
+    // 字体子集化：成功则内容流/ToUnicode/W 全用新 gid，BaseFont 加子集前缀；
+    // 失败回退整字体 + 旧 gid（原行为）。字体流 FlateDecode 压缩。
+    let subset = font.and_then(|f| subset_font(f, &used));
+    let remap: HashMap<u16, u16> = subset.as_ref()
+        .map(|(_, m)| m.clone()).unwrap_or_default();
+    let new_gid = |old: u16| -> u16 {
+        if subset.is_some() {
+            remap.get(&old).copied().unwrap_or(0)
+        } else {
+            old
+        }
+    };
     let encode = |text: &str| -> String {
         match font {
             Some(f) => text.chars().map(|c| {
-                format!("{:04X}", f.cmap.get(&(c as u32)).copied().unwrap_or(0))
+                let old = f.cmap.get(&(c as u32)).copied().unwrap_or(0);
+                format!("{:04X}", new_gid(old))
             }).collect(),
             None => text.encode_utf16().map(|u| format!("{u:04X}")).collect(),
         }
@@ -1766,31 +2593,43 @@ fn pdf_serialize(pages: &[PdfPage], font: Option<&PdfFont>) -> Vec<u8> {
     let mut objects: Vec<Vec<u8>> = Vec::new();
     let n_pages = pages.len();
     // 1 catalog, 2 pages, 3 font, 4 cidfont, 5 descriptor, 6 fontfile, 7 tounicode,
-    // 8.. page/content 交替
+    // 8.. page/content 交替，其后图片 XObject（+ SMask）
     let page_ids: Vec<usize> = (0..n_pages).map(|i| 8 + i * 2).collect();
+    let image_id = 8 + n_pages * 2;
     objects.push(b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
     objects.push(format!("<< /Type /Pages /Kids [{}] /Count {} >>",
         page_ids.iter().map(|i| format!("{i} 0 R")).collect::<Vec<_>>().join(" "),
         n_pages).into_bytes());
     match font {
         Some(f) => {
+            let base_name = if subset.is_some() {
+                format!("QDSEOT+{}", f.name)
+            } else {
+                f.name.clone()
+            };
             objects.push(format!(
                 "<< /Type /Font /Subtype /Type0 /BaseFont /{} /Encoding /Identity-H /DescendantFonts [4 0 R] /ToUnicode 7 0 R >>",
-                f.name).into_bytes());
+                base_name).into_bytes());
             let w_arr: Vec<String> = used.iter().map(|(g, _)| {
-                format!("{} [{}]", g,
+                format!("{} [{}]", new_gid(*g),
                         f.widths.get(*g as usize).copied().unwrap_or(1000.0) as i32)
             }).collect();
             objects.push(format!(
                 "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /{} /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 5 0 R /DW 1000 /W [{}] >>",
-                f.name, w_arr.join(" ")).into_bytes());
+                base_name, w_arr.join(" ")).into_bytes());
             objects.push(format!(
                 "<< /Type /FontDescriptor /FontName /{} /Flags 4 /FontBBox [{} {} {} {}] /Ascent {} /Descent {} /CapHeight 700 /StemV 80 /FontFile2 6 0 R >>",
-                f.name, f.bbox[0], f.bbox[1], f.bbox[2], f.bbox[3],
+                base_name, f.bbox[0], f.bbox[1], f.bbox[2], f.bbox[3],
                 f.ascent, f.descent).into_bytes());
-            let mut ff = format!("<< /Length {} /Length1 {} >>\nstream\n",
-                                 f.data.len(), f.data.len()).into_bytes();
-            ff.extend_from_slice(&f.data);
+            let font_data: &[u8] = match &subset {
+                Some((data, _)) => data,
+                None => &f.data,
+            };
+            let compressed = zlib_compress(font_data);
+            let mut ff = format!(
+                "<< /Length {} /Length1 {} /Filter /FlateDecode >>\nstream\n",
+                compressed.len(), font_data.len()).into_bytes();
+            ff.extend_from_slice(&compressed);
             ff.extend_from_slice(b"\nendstream");
             objects.push(ff);
             let mut cmap = String::from(
@@ -1801,7 +2640,7 @@ fn pdf_serialize(pages: &[PdfPage], font: Option<&PdfFont>) -> Vec<u8> {
                     let uni: String = char::from_u32(*cp)
                         .map(|c| c.to_string().encode_utf16().map(|u| format!("{u:04X}")).collect())
                         .unwrap_or_else(|| format!("{cp:04X}"));
-                    cmap.push_str(&format!("<{g:04X}> <{uni}>\n"));
+                    cmap.push_str(&format!("<{:04X}> <{}>\n", new_gid(*g), uni));
                 }
                 cmap.push_str("endbfchar\n");
             }
@@ -1819,9 +2658,14 @@ fn pdf_serialize(pages: &[PdfPage], font: Option<&PdfFont>) -> Vec<u8> {
     }
     for (i, page) in pages.iter().enumerate() {
         let content_id = page_ids[i] + 1;
+        let xobject = if image.is_some() {
+            format!(" /XObject << /Im1 {} 0 R >>", image_id)
+        } else {
+            String::new()
+        };
         objects.push(format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {:.2} {:.2}] /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >>",
-            page.w, page.h, content_id).into_bytes());
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {:.2} {:.2}] /Resources << /Font << /F1 3 0 R >>{} >> /Contents {} 0 R >>",
+            page.w, page.h, xobject, content_id).into_bytes());
         let mut content = String::new();
         for op in &page.ops {
             match op {
@@ -1847,10 +2691,40 @@ fn pdf_serialize(pages: &[PdfPage], font: Option<&PdfFont>) -> Vec<u8> {
                         "0.5 w {:.2} {:.2} {:.2} {:.2} re S\n",
                         x, page.h - y - h, w, h));
                 }
+                PdfOp::Image { x, y, w, h } => {
+                    if image.is_some() {
+                        content.push_str(&format!(
+                            "q {:.2} 0 0 {:.2} {:.2} {:.2} cm /Im1 Do Q\n",
+                            w, h, x, page.h - y - h));
+                    }
+                }
             }
         }
         objects.push(format!("<< /Length {} >>\nstream\n{}endstream",
                              content.len(), content).into_bytes());
+    }
+    if let Some(img) = image {
+        let rgb_z = zlib_compress(&img.rgb);
+        let smask = if img.alpha.is_some() {
+            format!(" /SMask {} 0 R", image_id + 1)
+        } else {
+            String::new()
+        };
+        let mut obj = format!(
+            "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length {}{} >>\nstream\n",
+            img.w, img.h, rgb_z.len(), smask).into_bytes();
+        obj.extend_from_slice(&rgb_z);
+        obj.extend_from_slice(b"\nendstream");
+        objects.push(obj);
+        if let Some(alpha) = &img.alpha {
+            let alpha_z = zlib_compress(alpha);
+            let mut obj = format!(
+                "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>\nstream\n",
+                img.w, img.h, alpha_z.len()).into_bytes();
+            obj.extend_from_slice(&alpha_z);
+            obj.extend_from_slice(b"\nendstream");
+            objects.push(obj);
+        }
     }
     let mut out: Vec<u8> = Vec::new();
     out.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
@@ -1872,7 +2746,6 @@ fn pdf_serialize(pages: &[PdfPage], font: Option<&PdfFont>) -> Vec<u8> {
         objects.len() + 1, xref).as_bytes());
     out
 }
-
 fn tpl_col_widths_pt(tpl: &Value, geom: &PageGeom) -> Vec<f64> {
     let cols = tpl.get("cols").and_then(|c| c.as_array()).cloned().unwrap_or_default();
     let sum: f64 = cols.iter().map(|c| fnum(c, "width")).sum();
@@ -2000,10 +2873,18 @@ pub(crate) fn build_notice_pdf(raw: &HashMap<String, Vec<Value>>, n: &Value) -> 
     pdf_text(page, geom.left, y + 10.0, 10.0, false, &s(&tpl, "company"));
     pdf_text_right(page, f, geom.right, y + 10.0, 10.0, false,
                    &format!("表单编号：{}", s(&tpl, "form_no")));
-    pdf_serialize(&pages, f)
+    pdf_serialize(&pages, f, None)
 }
 /// BOM PDF：母版标题18/右上8/正文10，页脚第x页/共y页+表单编号，页面照模板。
+/// logo 运行时读 exe/db 同目录 logo.png（自写 PNG 解码嵌 Image XObject +
+/// alpha SMask，左上同 Excel A1:B3 区）；无 logo/解码失败回退文字抬头。
 pub(crate) fn build_bom_pdf(raw: &HashMap<String, Vec<Value>>, bom: &Value) -> Vec<u8> {
+    let logo = read_logo_png();
+    build_bom_pdf_with_logo(raw, bom, logo.as_deref())
+}
+fn build_bom_pdf_with_logo(raw: &HashMap<String, Vec<Value>>, bom: &Value,
+                           logo_png: Option<&[u8]>) -> Vec<u8> {
+    let logo_img = logo_png.and_then(decode_png);
     let tpl = template_of(raw, "bom");
     let geom = page_geom(&tpl);
     let font = find_pdf_font();
@@ -2015,9 +2896,24 @@ pub(crate) fn build_bom_pdf(raw: &HashMap<String, Vec<Value>>, bom: &Value) -> V
     let mut y = geom.top;
     {
         let page = pages.last_mut().unwrap();
-        pdf_text(page, geom.left, y + 16.0, 15.0, true, "荃鼎医疗");
-        pdf_text(page, geom.left, y + 29.0, 8.0, false,
-                 &s(&tpl, "company"));
+        if let Some(img) = &logo_img {
+            // 左上 logo：高 30pt 按原图比例，宽封顶内容宽 34%（窄纸不压标题）
+            let aspect = img.w as f64 / img.h.max(1) as f64;
+            let mut lh = 30.0;
+            let mut lw = lh * aspect;
+            let max_w = geom.content_w() * 0.34;
+            if lw > max_w {
+                lw = max_w;
+                lh = lw / aspect;
+            }
+            page.ops.push(PdfOp::Image {
+                x: geom.left, y: y + (36.0 - lh) / 2.0, w: lw, h: lh,
+            });
+        } else {
+            pdf_text(page, geom.left, y + 16.0, 15.0, true, "荃鼎医疗");
+            pdf_text(page, geom.left, y + 29.0, 8.0, false,
+                     &s(&tpl, "company"));
+        }
         pdf_text_center(page, f, (geom.left + geom.right) / 2.0, y + 22.0,
                         18.0, true, &s(&tpl, "title"));
         let date = s(bom, "created_at").chars().take(10).collect::<String>()
@@ -2082,7 +2978,7 @@ pub(crate) fn build_bom_pdf(raw: &HashMap<String, Vec<Value>>, bom: &Value) -> V
         pdf_text_right(page, f, geom.right, geom.h - 18.0, 9.0, false,
                        &format!("表单编号：{}", s(&tpl, "form_no")));
     }
-    pdf_serialize(&pages, f)
+    pdf_serialize(&pages, f, logo_img.as_ref())
 }
 
 // ---------- 启动：预置补齐 + 重置登录密码 flag（Go Store.load） ----------
@@ -2455,7 +3351,7 @@ impl Erp {
             .child(todo)
             .child(recent)
             .child(div().text_sm().text_color(rgb(0x5b6b7f)).child(format!(
-                "与 Go 版共用数据库 {}。GPUI v0.7.0 全模块可写：主数据/批次/库存单据/BOM/通知单/工单/表单模板，Excel 与 PDF 导出打印、CSV 导入导出、备份恢复、仪表台预警（临期 30 天）。",
+                "与 Go 版共用数据库 {}。GPUI v0.8.0 全模块可写：主数据/批次/库存单据/BOM/通知单/工单/表单模板，Excel 与 PDF 导出打印、CSV 导入导出、备份恢复、仪表台预警（临期 90 天、设备到期 30 天）。",
                 self.data.db_path)))
     }
 }
@@ -2606,12 +3502,14 @@ impl Erp {
                 .cloned().unwrap_or_default();
             (e, details)
         };
+        let geom = paper_geom(tpl, self.paper_zoom);
+        let zoom = geom.zoom;
         let fs = fnum(tpl, "font_size");
-        let fs = if fs <= 0.0 { 13.0 } else { fs } as f32;
+        let fs = (if fs <= 0.0 { 13.0 } else { fs } as f32) * zoom;
         let title_fs = fnum(tpl, "title_size");
-        let title_fs = if title_fs <= 0.0 { 29.0 } else { title_fs } as f32;
+        let title_fs = (if title_fs <= 0.0 { 29.0 } else { title_fs } as f32) * zoom;
         let row_h = fnum(tpl, "row_height");
-        let row_h = if row_h <= 0.0 { 30.0 } else { row_h } as f32;
+        let row_h = (if row_h <= 0.0 { 30.0 } else { row_h } as f32) * zoom;
         let cols = tpl.get("cols").and_then(|c| c.as_array()).cloned().unwrap_or_default();
         let infos = tpl.get("infos").and_then(|c| c.as_array()).cloned().unwrap_or_default();
         let cell = |text: String, w: f32, center: bool, h: f32| {
@@ -2621,9 +3519,13 @@ impl Erp {
             if center { d = d.justify_center().text_center(); }
             d.child(text)
         };
-        let total_w: f32 = cols.iter().map(|c| fnum(c, "width") as f32 * 9.8).sum();
-        let mut paper = div().w(px(total_w + 48.)).bg(rgb(0xffffff)).shadow_md()
-            .px_6().py_5().flex().flex_col().text_color(rgb(0x111111))
+        let pcts: Vec<f64> = cols.iter().map(|c| fnum(c, "width")).collect();
+        let widths = geom.col_widths(&pcts);
+        let mut paper = div().w(px(geom.page_w())).min_h(px(geom.page_h()))
+            .bg(rgb(0xffffff)).shadow_md()
+            .pl(px(geom.mm(geom.margin_l))).pr(px(geom.mm(geom.margin_r)))
+            .pt(px(geom.mm(geom.margin_t))).pb(px(geom.mm(geom.margin_b)))
+            .flex().flex_col().text_color(rgb(0x111111))
             .text_size(px(fs))
             .child(div().flex().justify_center()
                 .child(div().text_size(px(title_fs))
@@ -2635,9 +3537,8 @@ impl Erp {
                 })));
         let mut head = div().flex().border_1().border_color(rgb(0x333333))
             .font_weight(gpui::FontWeight::BOLD);
-        for c in &cols {
-            head = head.child(cell(s(c, "header"), fnum(c, "width") as f32 * 9.8,
-                                   true, 36.));
+        for (ci, c) in cols.iter().enumerate() {
+            head = head.child(cell(s(c, "header"), widths[ci], true, 36. * zoom));
         }
         paper = paper.child(head);
         if rows_data.is_empty() {
@@ -2647,12 +3548,12 @@ impl Erp {
         for (i, r) in rows_data.iter().enumerate() {
             let mut row = div().flex().border_l_1().border_r_1().border_b_1()
                 .border_color(rgb(0x333333));
-            for c in &cols {
+            for (ci, c) in cols.iter().enumerate() {
                 let field = s(c, "field");
                 let center = !["item_name", "name"].contains(&field.as_str());
                 row = row.child(cell(
                     field_val(&self.data.raw, r, &field, i, Some(c)),
-                    fnum(c, "width") as f32 * 9.8, center, row_h));
+                    widths[ci], center, row_h));
             }
             paper = paper.child(row);
         }
@@ -2927,7 +3828,7 @@ impl Erp {
                 "数据库：{}（与 Go 版共用，保存前自动备份到 backup/，检测到 Go 版改动先刷新不覆盖）",
                 self.data.db_path)))
             .child(div().text_color(rgb(0x5b6b7f)).child(
-                "GPUI 版 v0.7.0：全模块可写，表单模板编辑、通知单/BOM Excel 导出与 PDF 打印（export/ 目录，PDF 调用系统阅读器打开打印）、CSV 导入导出、备份恢复、仪表台预警、预置补齐。"));
+                "GPUI 版 v0.8.0：全模块可写，表单模板编辑、通知单/BOM Excel 导出与 PDF 打印（export/ 目录，PDF 调用系统阅读器打开打印）、CSV 导入导出、备份恢复、仪表台预警、预置补齐。"));
         if !self.notice.is_empty() {
             root = root.child(div().text_sm().text_color(rgb(0x166534))
                 .child(self.notice.clone()));
@@ -3097,5 +3998,252 @@ impl Erp {
                     }))));
         }
         root.child(demo).into_any_element()
+    }
+}
+
+// ---------- v0.8.0 补齐任务 A 测试：logo / 临期90天 / 导出目录 / 字体子集 ----------
+#[cfg(test)]
+mod tests_v080a {
+    use super::*;
+
+    fn contains(hay: &[u8], needle: &[u8]) -> bool {
+        hay.windows(needle.len()).any(|w| w == needle)
+    }
+    /// 合成 RGBA PNG（4x2，行0 filter0、行1 filter1 Sub），alpha 非全不透明。
+    fn synthetic_png() -> Vec<u8> {
+        let px: [[u8; 4]; 8] = [
+            [255, 0, 0, 255], [0, 255, 0, 128], [0, 0, 255, 255], [10, 20, 30, 0],
+            [200, 100, 50, 255], [1, 2, 3, 4], [90, 80, 70, 60], [0, 0, 0, 255],
+        ];
+        let mut raw: Vec<u8> = vec![0];
+        for p in &px[0..4] {
+            raw.extend_from_slice(p);
+        }
+        raw.push(1); // Sub
+        for (i, p) in px[4..8].iter().enumerate() {
+            for ch in 0..4 {
+                let left = if i == 0 { 0 } else { px[4 + i - 1][ch] };
+                raw.push(p[ch].wrapping_sub(left));
+            }
+        }
+        let chunk = |tag: &[u8; 4], data: &[u8]| -> Vec<u8> {
+            let mut out = (data.len() as u32).to_be_bytes().to_vec();
+            out.extend_from_slice(tag);
+            out.extend_from_slice(data);
+            let mut crc_data = tag.to_vec();
+            crc_data.extend_from_slice(data);
+            out.extend_from_slice(&crc32(&crc_data).to_be_bytes());
+            out
+        };
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&4u32.to_be_bytes());
+        ihdr.extend_from_slice(&2u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(&chunk(b"IHDR", &ihdr));
+        png.extend_from_slice(&chunk(b"IDAT", &zlib_compress(&raw)));
+        png.extend_from_slice(&chunk(b"IEND", &[]));
+        png
+    }
+    fn bom_fixture() -> (HashMap<String, Vec<Value>>, Value) {
+        let mut raw: HashMap<String, Vec<Value>> = HashMap::new();
+        raw.insert("items".into(), vec![
+            serde_json::json!({"code":"P1","name":"除颤电极","uom":"片"}),
+            serde_json::json!({"code":"RM1","name":"导电凝胶","uom":"kg"}),
+        ]);
+        let bom = serde_json::json!({
+            "id":"BOM-P1","item_code":"P1","customer":"测试客户","version":1,
+            "qty":1,"created_at":"2026-12-31",
+            "items":[{"item_code":"RM1","qty":0.04,"uom":"kg","remark":""}],
+        });
+        (raw, bom)
+    }
+
+    #[test]
+    fn zlib_roundtrip() {
+        let mut seed = 0x12345678u32;
+        let random: Vec<u8> = (0..50_000).map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 24) as u8
+        }).collect();
+        for data in [Vec::new(), b"a".to_vec(), vec![7u8; 100_000],
+                     "荃鼎医疗 BOM物料清单 ".repeat(2000).into_bytes(), random] {
+            let z = zlib_compress(&data);
+            assert_eq!(zlib_decompress(&z).unwrap(), data,
+                       "往返 len={}", data.len());
+        }
+        // 重复数据应显著压缩
+        assert!(zlib_compress(&vec![7u8; 100_000]).len() < 2_000);
+    }
+
+    #[test]
+    fn png_decode_rgba_filters() {
+        let img = decode_png(&synthetic_png()).expect("合成 PNG 应可解");
+        assert_eq!((img.w, img.h), (4, 2));
+        assert_eq!(&img.rgb[0..3], &[255, 0, 0]);
+        assert_eq!(&img.rgb[12..15], &[200, 100, 50], "Sub 过滤行还原");
+        let alpha = img.alpha.expect("alpha 非全不透明应有 SMask 数据");
+        assert_eq!(alpha[1], 128);
+        assert_eq!(alpha[3], 0);
+        assert!(decode_png(b"not a png").is_none());
+    }
+
+    #[test]
+    fn bom_xlsx_logo_and_fallback() {
+        let (raw, bom) = bom_fixture();
+        let png = synthetic_png();
+        let with = build_bom_xlsx_with_logo(&raw, &bom, Some(&png));
+        assert!(contains(&with, b"xl/media/image1.png"), "应嵌 media");
+        assert!(contains(&with, b"xl/drawings/drawing1.xml"));
+        assert!(contains(&with, b"<drawing r:id=\"rId1\"/>"));
+        assert!(contains(&with, &png), "PNG 原样嵌入");
+        let without = build_bom_xlsx_with_logo(&raw, &bom, None);
+        assert!(!contains(&without, b"xl/media/image1.png"));
+        assert!(contains(&without, "荃鼎医疗".as_bytes()), "无 logo 文字抬头");
+    }
+
+    #[test]
+    fn alerts_expiring_90d_equip_30d() {
+        let mut raw: HashMap<String, Vec<Value>> = HashMap::new();
+        raw.insert("items".into(), vec![
+            serde_json::json!({"code":"EXP","name":"临期料","uom":"个"}),
+        ]);
+        raw.insert("batches".into(), vec![
+            serde_json::json!({"id":"B60","item_code":"EXP","expiry_date":"2027-03-01"}),
+            serde_json::json!({"id":"B120","item_code":"EXP","expiry_date":"2027-04-30"}),
+        ]);
+        raw.insert("ledger".into(), vec![
+            serde_json::json!({"item_code":"EXP","warehouse":"原材料仓","batch_no":"B60","actual_qty":5}),
+            serde_json::json!({"item_code":"EXP","warehouse":"原材料仓","batch_no":"B120","actual_qty":5}),
+        ]);
+        raw.insert("equipment".into(), vec![
+            serde_json::json!({"code":"E60","name":"60天设备","status":"在用","next_calibration":"2027-03-01"}),
+            serde_json::json!({"code":"E20","name":"20天设备","status":"在用","next_calibration":"2027-01-20"}),
+        ]);
+        let a = dashboard_alerts(&raw, "2026-12-31");
+        assert_eq!(a.expiring.len(), 1, "60天临期报、120天不报: {:?}", a.expiring);
+        assert_eq!(a.expiring[0].2, "B60");
+        assert_eq!(a.equip.len(), 1, "设备仍30天: {:?}", a.equip);
+        assert_eq!(a.equip[0].0, "E20");
+    }
+
+    #[test]
+    fn export_dir_settings_roundtrip() {
+        let dir = std::env::temp_dir()
+            .join(format!("qd_v080a_settings_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = dir.join("qd_erp_settings.json");
+        std::fs::write(&settings, "{\"other\":1}").unwrap();
+        assert!(configured_export_dir_from(&settings, &dir).is_none());
+        let chosen = dir.join("chosen");
+        set_export_dir_at(&settings, &chosen).unwrap();
+        assert!(chosen.is_dir(), "选择目录应被创建");
+        assert_eq!(configured_export_dir_from(&settings, &dir), Some(chosen));
+        assert_eq!(read_settings_from(&settings).get("other"),
+                   Some(&serde_json::json!(1)), "其它字段保留");
+        // 相对路径按 base 解析；空路径清除恢复默认
+        std::fs::write(&settings, "{\"export_dir\":\"rel_out\"}").unwrap();
+        assert_eq!(configured_export_dir_from(&settings, &dir),
+                   Some(dir.join("rel_out")));
+        set_export_dir_at(&settings, std::path::Path::new("")).unwrap();
+        assert!(configured_export_dir_from(&settings, &dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pdf_font_subset_size_and_text() {
+        let font_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("harmony.ttf");
+        let Ok(bytes) = std::fs::read(&font_path) else {
+            return; // 仓库无字体文件时跳过（运行时字体不进仓库同理）
+        };
+        let font = parse_pdf_font(&bytes, "HarmonyOS-Sans").expect("解析鸿蒙");
+        let text = "荃鼎医疗 BOM物料清单 除颤电极 导电凝胶 编制 审核 批准 \
+                    文件编号 版本 制定日期 客户名称 产品编码 序号 单位 单件用量 备注";
+        let mut used: Vec<(u16, u32)> = Vec::new();
+        let mut seen = HashSet::new();
+        for c in text.chars() {
+            if let Some(g) = font.cmap.get(&(c as u32)) {
+                if seen.insert(*g) {
+                    used.push((*g, c as u32));
+                }
+            }
+        }
+        assert!(used.len() > 30);
+        let (subset, remap) = subset_font(&font, &used).expect("子集化应成功");
+        assert!(subset.len() < 200_000,
+                "子集 {} 字节（整字体 {}）", subset.len(), font.data.len());
+        // 子集可被同一解析器读回：cmap 码点 -> 新 gid，glyph 数紧凑
+        let sub_font = parse_pdf_font(&subset, "sub").expect("子集可解析");
+        for (old, cp) in &used {
+            assert_eq!(sub_font.cmap.get(cp), remap.get(old),
+                       "码点 U+{cp:04X} 映射");
+        }
+        assert!(sub_font.widths.len() < used.len() * 4 + 16,
+                "glyph 数 {} 应紧凑（含 composite 依赖）", sub_font.widths.len());
+        // 整 PDF：<500KB、子集前缀、ToUnicode 含新 gid -> 码点（文本可提取）
+        let page = PdfPage { w: 842.0, h: 595.0, ops: vec![PdfOp::Text {
+            x: 40.0, y: 60.0, size: 12.0, bold: false, text: text.to_string(),
+        }] };
+        let pdf = pdf_serialize(&[page], Some(&font), None);
+        assert!(pdf.len() < 500_000, "PDF {} 字节应 <500KB", pdf.len());
+        assert!(contains(&pdf, b"QDSEOT+HarmonyOS-Sans"));
+        let (old0, cp0) = used[0];
+        let expect = format!("<{:04X}> <{:04X}>", remap[&old0], cp0);
+        assert!(contains(&pdf, expect.as_bytes()), "ToUnicode 应含 {expect}");
+        // composite glyph 依赖闭包（DejaVu 的 é/ü/ñ 为组合字形，缺失则跳过）
+        let dejavu = std::path::Path::new(
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf");
+        if let Ok(db) = std::fs::read(dejavu) {
+            if let Some(df) = parse_pdf_font(&db, "DejaVuSans") {
+                let dused: Vec<(u16, u32)> = "éüñ".chars()
+                    .filter_map(|c| df.cmap.get(&(c as u32))
+                        .map(|g| (*g, c as u32)))
+                    .collect();
+                assert_eq!(dused.len(), 3);
+                let (dsub, dremap) = subset_font(&df, &dused)
+                    .expect("composite 子集化应成功");
+                let dparsed = parse_pdf_font(&dsub, "dsub")
+                    .expect("composite 子集可解析");
+                for (old, cp) in &dused {
+                    assert_eq!(dparsed.cmap.get(cp), dremap.get(old));
+                }
+                assert!(dparsed.widths.len() > dused.len() + 1,
+                        "应含 composite 依赖 glyph，实际 {}",
+                        dparsed.widths.len());
+            }
+        }
+    }
+
+    #[test]
+    fn bom_pdf_logo_image_and_size() {
+        let (raw, bom) = bom_fixture();
+        let png = synthetic_png();
+        let pdf = build_bom_pdf_with_logo(&raw, &bom, Some(&png));
+        assert_eq!(&pdf[0..4], b"%PDF");
+        assert!(contains(&pdf, b"/Subtype /Image"), "应嵌 logo 图片");
+        assert!(contains(&pdf, b"/SMask"), "alpha 应走 SMask");
+        assert!(contains(&pdf, b"/Im1 Do"));
+        assert!(pdf.len() < 500_000, "BOM PDF {} 字节应 <500KB", pdf.len());
+        let plain = build_bom_pdf_with_logo(&raw, &bom, None);
+        assert!(!contains(&plain, b"/Subtype /Image"), "无 logo 不嵌图");
+        assert!(plain.len() < 500_000);
+    }
+
+    /// 手工验证：QD_TEST_LOGO=/path/logo.png cargo test -- --ignored dump
+    /// 生成 /tmp/qd_v080a_bom.{xlsx,pdf} 供外部工具验（logo 不进仓库）。
+    #[test]
+    #[ignore]
+    fn dump_real_logo_exports() {
+        let (raw, bom) = bom_fixture();
+        let logo = std::env::var("QD_TEST_LOGO").ok()
+            .and_then(|p| std::fs::read(p).ok());
+        let xlsx = build_bom_xlsx_with_logo(&raw, &bom, logo.as_deref());
+        let pdf = build_bom_pdf_with_logo(&raw, &bom, logo.as_deref());
+        std::fs::write("/tmp/qd_v080a_bom.xlsx", &xlsx).unwrap();
+        std::fs::write("/tmp/qd_v080a_bom.pdf", &pdf).unwrap();
+        eprintln!("xlsx {} bytes, pdf {} bytes, logo {:?}",
+                  xlsx.len(), pdf.len(), logo.as_ref().map(|l| l.len()));
     }
 }

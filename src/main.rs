@@ -1,9 +1,12 @@
-// 荃鼎制造库存 ERP — Rust + GPUI 原生版 v0.7.0（最后一批：模板/导出打印/导入导出/备份/预警）
+// 荃鼎制造库存 ERP — Rust + GPUI 原生版 v0.8.0（补齐批 B：logo/独立工单/纸面 mm 缩放/导出目录/种子引导）
 // 与 Go 版共用 qd_erp.db（每集合一张表 k/v JSON 行）。
 // v0.6.0：主数据/批次/库存单据/BOM 可写 + 生产通知单/工单全流程（照 Go 版，台账只追加）。
-// v0.7.0：四张表单模板上下两栏编辑（参数锁定）、通知单/BOM Excel 导出与 PDF 打印、
+// v0.8.0：四张表单模板上下两栏编辑（参数锁定）、通知单/BOM Excel 导出与 PDF 打印、
 // 期初/物料 CSV 导入、台账/结存/物料 CSV 导出、备份恢复清空演示、仪表台预警、
 // 预置补齐（种子库 qd_erp_seed.db 运行时读取，不进公开仓库）。
+// v0.8.0 B：BOM 纸面运行时读 exe 同目录 logo.png（不进仓库，无图文字抬头回退）；
+// 独立新建工单（不经生产通知单）；BOM/通知单/模板纸面按模板 mm 真比例渲染
+// （1mm=3.7795px）+ 缩放档位；模型与设置导出目录 UI；无种子文件明确引导。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use gpui::{
@@ -67,6 +70,79 @@ fn db_path() -> PathBuf {
     }
     let exe = std::env::current_exe().unwrap_or_default();
     exe.parent().unwrap_or(std::path::Path::new(".")).join("qd_erp.db")
+}
+
+/// 纸面 mm 精确缩放基准：96dpi 下 1mm = 3.7795px（100% 时纸面与真实纸张等大）。
+const MM_PX: f32 = 3.7795;
+const PAPER_ZOOMS: [f32; 4] = [0.7, 0.85, 1.0, 1.3];
+
+/// 模板纸面几何：页面 mm、边距 mm、内容区与列宽 px（列宽模板值为内容区百分比，
+/// 按 mm 比例换算；总和 <100 时同 PDF 口径只占相应比例，>100 时归一到内容区）。
+struct PaperGeom {
+    page_w_mm: f64,
+    page_h_mm: f64,
+    margin_l: f64,
+    margin_r: f64,
+    margin_t: f64,
+    margin_b: f64,
+    zoom: f32,
+}
+impl PaperGeom {
+    fn mm(&self, v: f64) -> f32 { (v as f32) * MM_PX * self.zoom }
+    fn page_w(&self) -> f32 { self.mm(self.page_w_mm) }
+    fn page_h(&self) -> f32 { self.mm(self.page_h_mm) }
+    fn content_w_mm(&self) -> f64 {
+        (self.page_w_mm - self.margin_l - self.margin_r).max(10.0)
+    }
+    fn content_w(&self) -> f32 { self.mm(self.content_w_mm()) }
+    /// 模板列宽% -> px（mm 比例：内容区 mm × 列宽% / 归一分母）。
+    fn col_widths(&self, pcts: &[f64]) -> Vec<f32> {
+        let sum: f64 = pcts.iter().filter(|p| **p > 0.0).sum();
+        if sum <= 0.0 {
+            return pcts.iter().map(|_| 0.0).collect();
+        }
+        let total_mm = if sum < 100.0 {
+            self.content_w_mm() * sum / 100.0
+        } else {
+            self.content_w_mm()
+        };
+        pcts.iter().map(|p| self.mm(total_mm * p.max(0.0) / sum)).collect()
+    }
+}
+fn paper_geom(tpl: &Value, zoom: f32) -> PaperGeom {
+    let (page_w_mm, page_h_mm) = page_dims(&s(tpl, "page_size"));
+    let (margin_l, margin_r, margin_t, margin_b) = tpl_margins(tpl);
+    PaperGeom {
+        page_w_mm, page_h_mm, margin_l, margin_r, margin_t, margin_b,
+        zoom: if zoom > 0.0 { zoom } else { 1.0 },
+    }
+}
+
+/// BOM 纸面 logo：运行时读 exe 同目录 logo.png（交付 zip 内附，不进公开仓库）。
+/// 文件缺失/非 PNG/读取失败返回 None，纸面回退文字抬头。
+fn load_logo_image() -> Option<std::sync::Arc<gpui::Image>> {
+    let exe = std::env::current_exe().ok()?;
+    let path = exe.parent()?.join("logo.png");
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() < 8 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
+        return None;
+    }
+    Some(std::sync::Arc::new(gpui::Image::from_bytes(
+        gpui::ImageFormat::Png, bytes)))
+}
+
+/// 无种子文件时的明确引导（恢复演示/预置补齐不可用时展示）。
+fn seed_missing_guidance(seed_path: &std::path::Path, db_exists: bool) -> String {
+    format!(
+        "未找到种子库 {}：预置物料/签名人员/设备补齐与「恢复演示数据」暂不可用。\
+         请把完整交付 zip 里的 qd_erp_seed.db 放到 exe 同目录（与 qd_erp.db、logo.png 同一文件夹）后重启程序；\
+         或直接用完整 zip 解压到新文件夹再打开。{}",
+        seed_path.display(),
+        if db_exists {
+            "现有 qd_erp.db 不会被覆盖：种子只用于补齐缺失的预置项与恢复演示，已有业务数据保持不变。"
+        } else {
+            "同目录也没有 qd_erp.db 时，程序会先用种子库释放一份初始库；已有 qd_erp.db 时绝不覆盖。"
+        })
 }
 
 fn s(v: &Value, k: &str) -> String {
@@ -137,7 +213,10 @@ fn load_data() -> Data {
         }
     }
     if !path.exists() {
-        d.error = format!("未找到数据库 {}，请用完整 zip 解压（包内附 qd_erp.db），或把本程序放到 Go 版 exe 同目录再打开。", d.db_path);
+        d.error = format!(
+            "未找到数据库 {}。{} 或把本程序放到 Go 版 exe 同目录（已有 qd_erp.db 处）再打开；已有库绝不覆盖。",
+            d.db_path,
+            seed_missing_guidance(&path.with_file_name("qd_erp_seed.db"), false));
         return d;
     }
     let conn = match rusqlite::Connection::open_with_flags(
@@ -363,6 +442,9 @@ enum Field {
     WoFinish(usize), // 0完工数量 1成品批号 2到期日
     Tpl(usize), // 模板编辑文本框序号（v070 tpl_texts）
     Path, // 导入/恢复文件路径
+    WoNewHead(usize), // 独立工单表头 0编码 1名称 2数量 3计划开始 4计划结束 5备注
+    WoNewLine(usize, usize), // 独立工单手工需求行 0编码 1名称 2数量
+    ExportDir, // 导出目录路径
 }
 
 #[derive(Clone, Default)]
@@ -412,6 +494,10 @@ struct Erp {
     tpl_sel: String,
     tpl_work: Option<Value>,
     tpl_texts: Vec<String>,
+    wo_new_form: Option<WoNewFormUi>,
+    paper_zoom: f32,
+    logo_image: Option<std::sync::Arc<gpui::Image>>,
+    export_dir_input: String,
     path_input: String,
     settings_confirm: String,
     notice: String,
@@ -470,6 +556,10 @@ impl Erp {
             tpl_sel: String::new(),
             tpl_work: None,
             tpl_texts: vec![String::new(); 400],
+            wo_new_form: None,
+            paper_zoom: 1.0,
+            logo_image: load_logo_image(),
+            export_dir_input: export_dir().display().to_string(),
             path_input: String::new(),
             settings_confirm: String::new(),
             notice: startup_note,
@@ -601,6 +691,30 @@ impl Erp {
                 &mut self.tpl_texts[i]
             }
             Field::Path => &mut self.path_input,
+            Field::ExportDir => &mut self.export_dir_input,
+            Field::WoNewHead(k) => {
+                if self.wo_new_form.is_none() { return &mut self.search; }
+                let f = self.wo_new_form.as_mut().unwrap();
+                match k {
+                    0 => &mut f.code_q,
+                    1 => &mut f.name_q,
+                    2 => &mut f.qty,
+                    3 => &mut f.planned_start,
+                    4 => &mut f.planned_end,
+                    _ => &mut f.description,
+                }
+            }
+            Field::WoNewLine(i, k) => {
+                let ok = self.wo_new_form.as_ref()
+                    .map(|f| i < f.lines.len()).unwrap_or(false);
+                if !ok { return &mut self.search; }
+                let line = &mut self.wo_new_form.as_mut().unwrap().lines[i];
+                match k {
+                    0 => &mut line.code_q,
+                    1 => &mut line.name_q,
+                    _ => &mut line.qty,
+                }
+            }
             Field::Se(i, k) => {
                 let ok = self.se_form.as_ref().map(|f| i < f.lines.len()).unwrap_or(false);
                 if !ok {
@@ -688,6 +802,9 @@ impl Erp {
                     Field::WoFinish(k) => Field::WoFinish((k + 1).min(2)),
                     Field::Tpl(i) => Field::Tpl(i + 1),
                     Field::Path => Field::Path,
+                    Field::ExportDir => Field::ExportDir,
+                    Field::WoNewHead(k) => Field::WoNewHead((k + 1).min(5)),
+                    Field::WoNewLine(i, k) => Field::WoNewLine(i, (k + 1).min(2)),
                 };
             }
             _ => {}
@@ -1732,7 +1849,7 @@ impl Erp {
                     .flex_col()
                     .gap_4()
                     .child(div().text_2xl().font_weight(gpui::FontWeight::BOLD).child("荃鼎制造库存 ERP"))
-                    .child(div().text_sm().text_color(rgb(0x5b6b7f)).child("Rust + GPUI 原生版 v0.7.0"))
+                    .child(div().text_sm().text_color(rgb(0x5b6b7f)).child("Rust + GPUI 原生版 v0.8.0"))
                     .child(self.input_box(Field::Name, "姓名", &self.name_input.clone(), "输入姓名", cx))
                     .child(self.input_box(Field::Password, "登录密码", &self.password_input.clone(), "输入密码", cx))
                     .when(!self.message.is_empty(), |d| {
@@ -3138,6 +3255,82 @@ impl Erp {
 }
 
 impl Erp {
+    /// 纸面缩放档位（70%/85%/100%/130%，内存记住选择；100% 为 mm 真比例）。
+    fn paper_zoom_bar(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let mut bar = div().flex().items_center().gap_2().flex_wrap()
+            .child(div().text_sm().text_color(rgb(0x5b6b7f))
+                .child("纸面缩放（按模板页面 mm 真比例，1mm=3.7795px）"));
+        for z in PAPER_ZOOMS {
+            let active = (self.paper_zoom - z).abs() < 0.001;
+            bar = bar.child(self.bom_btn(format!("paper-zoom-{}", (z * 100.0) as i32),
+                format!("{}%", (z * 100.0) as i32),
+                if active { 0x2563eb } else { 0xe8eef7 },
+                if active { 0xffffff } else { 0x17233a })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.paper_zoom = z;
+                    cx.notify();
+                })));
+        }
+        bar.into_any_element()
+    }
+    /// 模型与设置外层（v0.8.0 B）：导出目录设置 + 无种子引导，内层仍 v070 设置页。
+    fn render_settings_wrapped(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let seed_path = seed_db_path();
+        let seed_ok = seed_path.exists();
+        let current = export_dir();
+        let mut top = div().flex().flex_col().gap_2().rounded_lg()
+            .bg(rgb(0xffffff)).border_1().border_color(rgb(0xe2e8f2)).p_4()
+            .child(div().font_weight(gpui::FontWeight::BOLD).child("导出目录"))
+            .child(div().text_sm().text_color(rgb(0x5b6b7f)).child(format!(
+                "当前导出目录：{}（Excel/PDF/CSV/备份都保存到这里）",
+                current.display())))
+            .child(div().flex().items_end().gap_2().flex_wrap()
+                .child(div().flex().flex_col().gap_1()
+                    .child(div().text_sm().text_color(rgb(0x5b6b7f))
+                        .child("导出路径（完整文件夹路径，留空恢复默认 exe 同目录 export/）"))
+                    .child(self.se_input(Field::ExportDir,
+                        &self.export_dir_input.clone(),
+                        "如 D:\\荃鼎ERP\\导出", 520., cx)))
+                .child(self.bom_btn("export-dir-save".into(), "保存导出目录".into(),
+                    0x2563eb, 0xffffff)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.has_perm("model") {
+                            match set_export_dir(std::path::Path::new(
+                                this.export_dir_input.trim())) {
+                                Ok(dir) => {
+                                    this.export_dir_input =
+                                        dir.display().to_string();
+                                    this.notice = format!("导出目录已保存：{}",
+                                        dir.display());
+                                }
+                                Err(e) => this.notice = format!("导出目录保存失败：{e}"),
+                            }
+                        } else {
+                            this.notice = format!(
+                                "操作人 {} 没有模型与设置权限，请在基础信息-人员里开通",
+                                this.operator);
+                        }
+                        cx.notify();
+                    }))));
+        if !seed_ok {
+            top = top.child(div().rounded_md().bg(rgb(0xfff7ed)).border_1()
+                .border_color(rgb(0xfdba74)).p_3().text_sm()
+                .text_color(rgb(0x9a3412))
+                .child(seed_missing_guidance(&seed_path,
+                    db_path().exists())));
+        }
+        div().flex().flex_col().gap_3().size_full()
+            .child(top)
+            .child(div().flex_1().overflow_hidden().child(self.render_settings(cx)))
+            .into_any_element()
+    }
+    /// 表单模板外层：纸面缩放档位 + v070 模板编辑（BOM/通知单纸面走 mm 缩放）。
+    fn render_templates_wrapped(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        div().flex().flex_col().gap_2().size_full()
+            .child(self.paper_zoom_bar(cx))
+            .child(div().flex_1().overflow_hidden().child(self.render_templates(cx)))
+            .into_any_element()
+    }
     /// BOM 纸面（BOM.xlsx 版式）：标题 18 粗（屏显 24px）、右上文件编号/版本/制定日期 8 号（11px）、
     /// 客户/产品编码/产品名称、表头序号/物料编码/物料名称/单位/单件用量/备注、
     /// 编制/审核/批准、页脚表单编号（模板 form_no，默认 QP-032 FM060）。不显示金额。
@@ -3146,32 +3339,39 @@ impl Erp {
     }
     fn render_bom_paper_tpl(&self, bom: &Value, prod: &Value,
                             tpl_override: Option<&Value>) -> gpui::AnyElement {
-        let tpl = Some(tpl_override.cloned()
-            .unwrap_or_else(|| template_of(&self.data.raw, "bom")));
-        let title = tpl.as_ref().map(|t| s(t, "title"))
+        let tpl = tpl_override.cloned()
+            .unwrap_or_else(|| template_of(&self.data.raw, "bom"));
+        let title = Some(s(&tpl, "title"))
             .filter(|t| !t.is_empty()).unwrap_or_else(|| "BOM物料清单".into());
-        let form_no = tpl.as_ref().map(|t| s(t, "form_no"))
+        let form_no = Some(s(&tpl, "form_no"))
             .filter(|t| !t.is_empty()).unwrap_or_else(|| "QP-032 FM060".into());
-        let row_h = tpl.as_ref().map(|t| fnum(t, "row_height"))
-            .filter(|h| *h > 0.0).unwrap_or(26.0) as f32;
-        let mut cols: Vec<(String, String, f32)> = tpl.as_ref()
-            .and_then(|t| t.get("cols").and_then(|c| c.as_array()).cloned())
+        // mm 精确缩放：页面/边距照模板，列宽% 按内容区 mm 比例，字号随缩放档
+        let geom = paper_geom(&tpl, self.paper_zoom);
+        let z = geom.zoom;
+        let row_h = (if fnum(&tpl, "row_height") > 0.0 {
+            fnum(&tpl, "row_height")
+        } else { 26.0 }) as f32 * z;
+        let mut col_defs: Vec<(String, String, f64)> = tpl
+            .get("cols").and_then(|c| c.as_array()).cloned()
             .map(|arr| arr.iter().map(|c| (
-                s(c, "header"), s(c, "field"),
-                (fnum(c, "width") * 9.5) as f32)).collect())
+                s(c, "header"), s(c, "field"), fnum(c, "width"))).collect())
             .unwrap_or_default();
-        if cols.is_empty() {
-            cols = vec![
-                ("序号".into(), "no".into(), 48.), ("物料编码".into(), "code".into(), 137.),
-                ("物料名称".into(), "name".into(), 452.), ("单位".into(), "uom".into(), 91.),
-                ("单件用量".into(), "qty".into(), 107.), ("备注".into(), "remark".into(), 114.),
+        if col_defs.is_empty() {
+            col_defs = vec![
+                ("序号".into(), "no".into(), 5.1), ("物料编码".into(), "code".into(), 14.4),
+                ("物料名称".into(), "name".into(), 47.6), ("单位".into(), "uom".into(), 9.6),
+                ("单件用量".into(), "qty".into(), 11.3), ("备注".into(), "remark".into(), 12.0),
             ];
         }
+        let widths = geom.col_widths(
+            &col_defs.iter().map(|c| c.2).collect::<Vec<_>>());
+        let cols: Vec<(String, String, f32)> = col_defs.into_iter()
+            .zip(widths).map(|((h, f, _), w)| (h, f, w)).collect();
         let rows = bom_paper_rows(&self.data.raw, bom);
         let date = s(bom, "created_at").chars().take(10).collect::<String>().replace('-', "/");
         let version = fnum(bom, "version") as i64;
         let cell = |text: String, w: f32, center: bool| {
-            let mut d = div().w(px(w)).flex_none().h_full().px_2()
+            let mut d = div().w(px(w)).flex_none().h_full().px(px(8. * z))
                 .flex().items_center().border_r_1().border_color(rgb(0x9aa5b1))
                 .whitespace_nowrap().overflow_hidden().text_ellipsis();
             if center {
@@ -3179,36 +3379,52 @@ impl Erp {
             }
             d.child(text)
         };
-        let mut paper = div().bg(rgb(0xffffff)).shadow_md().px_6().py_5()
+        // 左上 logo：exe 同目录 logo.png（约 76.7×15.8mm 同 Go 纸面 290px 宽），
+        // 无图回退文字抬头
+        let logo_el: gpui::AnyElement = match &self.logo_image {
+            Some(img) => div().w(px(geom.mm(76.7))).flex_none().flex().items_center()
+                .child(gpui::img(img.clone())
+                    .w(px(geom.mm(76.7))).h(px(geom.mm(15.8))))
+                .into_any_element(),
+            None => div().w(px(geom.mm(76.7))).flex_none().flex().flex_col()
+                .child(div().text_size(px(20. * z)).font_weight(gpui::FontWeight::BOLD)
+                    .child("荃鼎医疗"))
+                .child(div().text_size(px(10. * z)).text_color(rgb(0x5b6b7f))
+                    .child("东莞市荃鼎医疗用品有限公司"))
+                .into_any_element(),
+        };
+        let cw = geom.content_w();
+        let mut paper = div().w(px(geom.page_w())).min_h(px(geom.page_h()))
+            .flex_none().bg(rgb(0xffffff)).shadow_md()
+            .pl(px(geom.mm(geom.margin_l))).pr(px(geom.mm(geom.margin_r)))
+            .pt(px(geom.mm(geom.margin_t))).pb(px(geom.mm(geom.margin_b)))
             .flex().flex_col().text_color(rgb(0x111111))
-            .child(div().flex().items_center().gap_3()
-                .child(div().w(px(290.)).flex_none().flex().flex_col()
-                    .child(div().text_size(px(20.)).font_weight(gpui::FontWeight::BOLD)
-                        .child("荃鼎医疗"))
-                    .child(div().text_size(px(10.)).text_color(rgb(0x5b6b7f))
-                        .child("东莞市荃鼎医疗用品有限公司")))
+            .child(div().flex().items_center().gap(px(12. * z))
+                .child(logo_el)
                 .child(div().flex_1().flex().justify_center()
-                    .child(div().text_size(px(24.)).font_weight(gpui::FontWeight::BOLD)
+                    .child(div().text_size(px(24. * z)).font_weight(gpui::FontWeight::BOLD)
                         .child(title)))
-                .child(div().w(px(230.)).flex_none().flex().flex_col().gap_1()
-                    .text_size(px(11.)).font_weight(gpui::FontWeight::BOLD)
+                .child(div().w(px(geom.mm(60.9))).flex_none().flex().flex_col()
+                    .gap(px(4. * z))
+                    .text_size(px(11. * z)).font_weight(gpui::FontWeight::BOLD)
                     .child(format!("文件编号 ：{}", s(bom, "item_code")))
                     .child(format!("版本：{version}.0"))
                     .child(format!("制定日期：{date}"))))
-            .child(div().h(px(2.)).bg(rgb(0x111111)).mt_2())
-            .child(div().flex().gap_3().py_2().text_size(px(13.))
+            .child(div().h(px(2. * z)).bg(rgb(0x111111)).mt(px(8. * z)))
+            .child(div().flex().gap(px(12. * z)).py(px(8. * z))
+                .text_size(px(13. * z))
                 .font_weight(gpui::FontWeight::BOLD)
-                .child(div().w(px(340.)).flex_none().whitespace_nowrap()
+                .child(div().w(px(cw * 0.36)).flex_none().whitespace_nowrap()
                     .overflow_hidden().text_ellipsis()
                     .child(format!("客户名称：{}", s(bom, "customer"))))
-                .child(div().w(px(260.)).flex_none().whitespace_nowrap()
+                .child(div().w(px(cw * 0.27)).flex_none().whitespace_nowrap()
                     .overflow_hidden().text_ellipsis()
                     .child(format!("产品编码：{}", s(bom, "item_code"))))
                 .child(div().flex_1().whitespace_nowrap().overflow_hidden().text_ellipsis()
                     .child(format!("产品名称：{}", s(prod, "name")))));
         // 表头
         let mut head = div().flex().bg(rgb(0xf2f4f7)).border_1()
-            .border_color(rgb(0x9aa5b1)).text_size(px(13.))
+            .border_color(rgb(0x9aa5b1)).text_size(px(13. * z))
             .font_weight(gpui::FontWeight::BOLD).h(px(row_h));
         for (label, _, w) in &cols {
             head = head.child(cell(label.clone(), *w, true));
@@ -3216,7 +3432,7 @@ impl Erp {
         paper = paper.child(head);
         for r in &rows {
             let mut row = div().flex().border_l_1().border_r_1().border_b_1()
-                .border_color(rgb(0x9aa5b1)).text_size(px(13.)).h(px(row_h))
+                .border_color(rgb(0x9aa5b1)).text_size(px(13. * z)).h(px(row_h))
                 .bg(if r.sub { rgb(0xfbfcfe) } else { rgb(0xffffff) });
             for (_, field, w) in &cols {
                 let (text, center) = match field.as_str() {
@@ -3233,13 +3449,14 @@ impl Erp {
             paper = paper.child(row);
         }
         paper = paper
-            .child(div().flex().items_center().h(px(52.)).text_size(px(13.))
-                .child(div().w(px(320.)).flex_none().child("编制："))
-                .child(div().w(px(220.)).flex_none().flex().justify_center().child("审核："))
+            .child(div().flex_1())
+            .child(div().flex().items_center().h(px(52. * z)).text_size(px(13. * z))
+                .child(div().w(px(cw * 0.34)).flex_none().child("编制："))
+                .child(div().w(px(cw * 0.23)).flex_none().flex().justify_center().child("审核："))
                 .child(div().flex_1().flex().justify_center().child("批准：")))
-            .child(div().flex().justify_between().text_size(px(11.))
+            .child(div().flex().justify_between().text_size(px(11. * z))
                 .text_color(rgb(0x333333))
-                .child(div().w(px(200.)).flex_none())
+                .child(div().w(px(cw * 0.21)).flex_none())
                 .child(div().child("第 1 页 / 共 1 页"))
                 .child(div().child(format!("表单编号：{form_no}"))));
         paper.into_any_element()
@@ -3508,7 +3725,9 @@ impl Erp {
                 }
                 root = root.child(div().flex().flex_col().gap_2().flex_1().overflow_hidden()
                     .child(bar)
-                    .child(div().id("bom-paper-wrap").flex_1().overflow_y_scroll()
+                    .child(self.paper_zoom_bar(cx))
+                    .child(div().id("bom-paper-wrap").flex_1()
+                        .overflow_y_scroll().overflow_x_scroll()
                         .bg(rgb(0xe8edf2)).rounded_lg().p_4()
                         .child(self.render_bom_paper(&bom, &prod))));
             }
@@ -3823,6 +4042,26 @@ fn create_work_order(raw: &mut HashMap<String, Vec<Value>>,
     *raw = r;
     *counters = c;
     Ok(out)
+}
+/// 独立新建工单（不经生产通知单，Go POST /work-orders + 手工需求行）：
+/// 有 BOM 按所选/默认 BOM 生成需求，无 BOM（no_bom）需求手工添加、可不加物料
+/// 直接完工；手工行在建单时一并加入（有 BOM 时为追加需求）。整单在克隆上执行，
+/// 任一手工行校验失败（物料不存在/数量≤0/仓库不可用）整单回滚、不落半单。
+/// manual=(物料编码, 需求数量, 源仓库)，源仓库空=工单源仓库。
+fn create_standalone_work_order(raw: &mut HashMap<String, Vec<Value>>,
+                                counters: &mut serde_json::Map<String, Value>,
+                                input: &WoCreateInput,
+                                manual: &[(String, f64, String)])
+    -> Result<String, String> {
+    let mut r = raw.clone();
+    let mut c = counters.clone();
+    let id = create_work_order(&mut r, &mut c, input)?;
+    for (code, qty, wh) in manual {
+        add_wo_item(&mut r, &id, code, *qty, wh)?;
+    }
+    *raw = r;
+    *counters = c;
+    Ok(id)
 }
 /// 为通知单指定行生成工单（Go generateNoticeWOs 的逐行版：每行可选所选/默认 BOM
 /// 或不引用 BOM）。choices=(行序, bom选择) bom选择 ""=默认、"NONE"=不引用、其余=BOM id；
@@ -4350,6 +4589,36 @@ struct WoAddUi {
     qty: String,
     source_warehouse: String,
 }
+#[derive(Clone, Default)]
+struct WoNewLineUi {
+    code_q: String,
+    name_q: String,
+    item_code: String,
+    item_name: String,
+    uom: String,
+    qty: String,
+    source_warehouse: String,
+}
+#[derive(Clone)]
+struct WoNewFormUi {
+    code_q: String,
+    name_q: String,
+    item_code: String,
+    item_name: String,
+    uom: String,
+    qty: String,
+    bom_choice: String, // ""=默认 BOM、"NONE"=不引用、其余=BOM id
+    source_warehouse: String,
+    wip_warehouse: String,
+    fg_warehouse: String,
+    explode: bool,
+    skip_transfer: bool,
+    planned_start: String,
+    planned_end: String,
+    description: String,
+    lines: Vec<WoNewLineUi>,
+    error: String,
+}
 
 impl Erp {
     fn wo_perm_ok(&mut self) -> bool {
@@ -4628,6 +4897,118 @@ impl Erp {
             },
         }
     }
+    /// 独立新建工单入口（不经生产通知单）：选产品/数量/仓库/BOM 版本或不引用，
+    /// 需求可手工添加行，也可不加物料创建后直接完工。
+    fn open_wo_new(&mut self) {
+        if !self.wo_perm_ok() { return; }
+        let whs = self.usable_warehouses();
+        let pick = |want: &str| if whs.iter().any(|w| w == want) {
+            want.to_string()
+        } else {
+            whs.first().cloned().unwrap_or_default()
+        };
+        let source = pick("原材料仓");
+        self.wo_new_form = Some(WoNewFormUi {
+            code_q: String::new(), name_q: String::new(),
+            item_code: String::new(), item_name: String::new(), uom: String::new(),
+            qty: "1000".into(), bom_choice: String::new(),
+            source_warehouse: source.clone(), wip_warehouse: pick("在制仓"),
+            fg_warehouse: pick("成品仓"), explode: false, skip_transfer: false,
+            planned_start: today_str(), planned_end: String::new(),
+            description: String::new(),
+            lines: vec![WoNewLineUi { qty: "1".into(),
+                source_warehouse: source, ..Default::default() }],
+            error: String::new(),
+        });
+        self.focus_field = Field::WoNewHead(0);
+        self.marked_range = None;
+    }
+    /// 提交独立工单；finish_now=true 时创建后立即全量完工（无需求或直接消耗
+    /// 模式；需先领料的需求会整单拦截回滚，提示先创建再领料）。
+    fn submit_wo_new(&mut self, finish_now: bool) {
+        let Some(form) = self.wo_new_form.clone() else { return };
+        let code = if !form.item_code.is_empty() {
+            form.item_code.clone()
+        } else {
+            form.code_q.trim().to_string()
+        };
+        let fail = |this: &mut Self, msg: String| {
+            if let Some(f) = &mut this.wo_new_form { f.error = msg; }
+        };
+        if code.is_empty() {
+            fail(self, "先点选生产产品（编码或名称双栏搜索）".into());
+            return;
+        }
+        let Some(qty) = parse_qty(&form.qty).filter(|q| *q > 0.0) else {
+            fail(self, "工单数量请输入大于 0 的数字".into());
+            return;
+        };
+        let mut manual: Vec<(String, f64, String)> = Vec::new();
+        for (i, l) in form.lines.iter().enumerate() {
+            let lcode = if !l.item_code.is_empty() {
+                l.item_code.clone()
+            } else {
+                l.code_q.trim().to_string()
+            };
+            if lcode.is_empty() && l.name_q.trim().is_empty() {
+                continue; // 空行跳过：可不加物料直接完工
+            }
+            if lcode.is_empty() {
+                fail(self, format!("手工需求第{}行请先点选物料", i + 1));
+                return;
+            }
+            let Some(lqty) = parse_qty(&l.qty).filter(|q| *q > 0.0) else {
+                fail(self, format!("手工需求第{}行数量请输入大于 0 的数字", i + 1));
+                return;
+            };
+            manual.push((lcode, lqty, l.source_warehouse.clone()));
+        }
+        let (no_bom, bom_id) = if form.bom_choice == "NONE" {
+            (true, String::new())
+        } else {
+            (false, form.bom_choice.clone())
+        };
+        let input = WoCreateInput {
+            production_item: code, bom_id, no_bom, qty,
+            source_warehouse: form.source_warehouse.clone(),
+            wip_warehouse: form.wip_warehouse.clone(),
+            fg_warehouse: form.fg_warehouse.clone(),
+            skip_transfer: form.skip_transfer, explode: form.explode,
+            notice_id: String::new(),
+            planned_start: form.planned_start.clone(),
+            planned_end: form.planned_end.clone(),
+            description: form.description.clone(),
+        };
+        let mut raw = self.data.raw.clone();
+        let mut counters = self.data.counters.clone();
+        let created = create_standalone_work_order(&mut raw, &mut counters,
+            &input, &manual).and_then(|id| {
+                if finish_now {
+                    finish_work_order(&mut raw, &mut counters, &id, qty, "", "")
+                        .map(|_| id)
+                } else {
+                    Ok(id)
+                }
+            });
+        match created {
+            Err(e) => fail(self, if finish_now {
+                format!("直接完工未执行（整单未创建）：{e}。可先点「创建工单」，再领料后完工。")
+            } else { e }),
+            Ok(id) => match self.persist(raw, counters) {
+                Ok(()) => {
+                    self.wo_new_form = None;
+                    self.notice = if finish_now {
+                        format!("独立工单 {id} 已创建并直接完工入库")
+                    } else {
+                        format!("独立工单 {id} 已创建（不经生产通知单），在工单详情领料/完工")
+                    };
+                    self.open_wo_detail(&id);
+                }
+                Err(e) if e == "EXTERNAL_CHANGED" => { self.wo_new_form = None; }
+                Err(e) => fail(self, e),
+            },
+        }
+    }
     fn open_wo_detail(&mut self, wo_id: &str) {
         self.wo_detail = Some(wo_id.into());
         self.wo_transfer = None;
@@ -4763,7 +5144,8 @@ impl Erp {
             Some((format, bytes)) => div().flex().items_center()
                 .child(gpui::img(std::sync::Arc::new(
                     gpui::Image::from_bytes(format, bytes)))
-                    .h(px(34.)).max_w(px(150.)))
+                    .h(px(34. * self.paper_zoom))
+                    .max_w(px(150. * self.paper_zoom)))
                 .into_any_element(),
             None => div().child(name.to_string()).into_any_element(),
         }
@@ -4776,37 +5158,46 @@ impl Erp {
     }
     fn render_notice_paper_tpl(&self, n: &Value,
                                tpl_override: Option<&Value>) -> gpui::AnyElement {
-        let tpl = Some(tpl_override.cloned()
-            .unwrap_or_else(|| template_of(&self.data.raw, "notice")));
-        let tget = |k: &str, dflt: &str| tpl.as_ref().map(|t| s(t, k))
+        let tpl = tpl_override.cloned()
+            .unwrap_or_else(|| template_of(&self.data.raw, "notice"));
+        let tget = |k: &str, dflt: &str| Some(s(&tpl, k))
             .filter(|v| !v.is_empty()).unwrap_or_else(|| dflt.into());
-        let tshow = |k: &str| tpl.as_ref().map(|t| t.get(k)
-            .and_then(|x| x.as_bool()).unwrap_or(true)).unwrap_or(true);
+        let tshow = |k: &str| tpl.get(k)
+            .and_then(|x| x.as_bool()).unwrap_or(true);
+        // mm 精确缩放：页面/边距照模板，列宽% 按内容区 mm 比例，字号随缩放档
+        let geom = paper_geom(&tpl, self.paper_zoom);
+        let z = geom.zoom;
         let title = tget("title", "生产通知单");
         let form_no = tget("form_no", "SZQD-F-069");
         let company = tget("company",
             "东莞市荃鼎医疗用品有限公司 Dongguan Quanding Medical Supplies Co.,Ltd");
-        let row_h = tpl.as_ref().map(|t| fnum(t, "row_height"))
-            .filter(|h| *h > 0.0).unwrap_or(65.0) as f32;
-        let mut cols: Vec<(String, String, f32)> = tpl.as_ref()
-            .and_then(|t| t.get("cols").and_then(|c| c.as_array()).cloned())
+        let row_h = (if fnum(&tpl, "row_height") > 0.0 {
+            fnum(&tpl, "row_height")
+        } else { 65.0 }) as f32 * z;
+        let mut col_defs: Vec<(String, String, f64)> = tpl
+            .get("cols").and_then(|c| c.as_array()).cloned()
             .map(|arr| arr.iter().map(|c| (
-                s(c, "header"), s(c, "field"), (fnum(c, "width") * 9.8) as f32)).collect())
+                s(c, "header"), s(c, "field"), fnum(c, "width"))).collect())
             .unwrap_or_default();
-        if cols.is_empty() {
-            cols = vec![
-                ("序号".into(), "no".into(), 42.), ("产品编号".into(), "item_code".into(), 134.),
-                ("产品名称".into(), "item_name".into(), 126.),
-                ("带扣/带线/其他规格描述".into(), "spec_desc".into(), 230.),
-                ("凝胶规格".into(), "gel_spec".into(), 75.),
-                ("基材规格&颜色".into(), "substrate".into(), 79.),
-                ("订单数量".into(), "qty_uom".into(), 69.),
-                ("订单交期".into(), "due_date".into(), 88.),
-                ("备注".into(), "remark".into(), 137.),
+        if col_defs.is_empty() {
+            col_defs = vec![
+                ("序号".into(), "no".into(), 4.26),
+                ("产品编号".into(), "item_code".into(), 13.71),
+                ("产品名称".into(), "item_name".into(), 12.9),
+                ("带扣/带线/其他规格描述".into(), "spec_desc".into(), 23.42),
+                ("凝胶规格".into(), "gel_spec".into(), 7.65),
+                ("基材规格&颜色".into(), "substrate".into(), 8.06),
+                ("订单数量".into(), "qty_uom".into(), 7.03),
+                ("订单交期".into(), "due_date".into(), 9.03),
+                ("备注".into(), "remark".into(), 13.94),
             ];
         }
-        let infos: Vec<(String, String)> = tpl.as_ref()
-            .and_then(|t| t.get("infos").and_then(|c| c.as_array()).cloned())
+        let widths = geom.col_widths(
+            &col_defs.iter().map(|c| c.2).collect::<Vec<_>>());
+        let cols: Vec<(String, String, f32)> = col_defs.into_iter()
+            .zip(widths).map(|((h, f, _), w)| (h, f, w)).collect();
+        let infos: Vec<(String, String)> = tpl
+            .get("infos").and_then(|c| c.as_array()).cloned()
             .map(|arr| arr.iter().map(|c| (s(c, "label"), s(c, "field"))).collect())
             .filter(|v: &Vec<(String, String)>| !v.is_empty())
             .unwrap_or_else(|| vec![
@@ -4828,9 +5219,10 @@ impl Erp {
                 _ => s(n, field),
             }
         };
-        let fs = px(13.33); // 10 号字
+        let fs = px(13.33 * z); // 10 号字（随缩放档）
         let cell = |text: String, w: f32, center: bool, h: f32| {
-            let mut d = div().w(px(w)).flex_none().h(px(h)).px_2().py_1()
+            let mut d = div().w(px(w)).flex_none().h(px(h))
+                .px(px(8. * z)).py(px(4. * z))
                 .flex().items_center().border_r_1().border_color(rgb(0x333333))
                 .whitespace_normal().overflow_hidden();
             if center {
@@ -4839,20 +5231,24 @@ impl Erp {
             d.child(text)
         };
         let total_w: f32 = cols.iter().map(|c| c.2).sum();
-        let mut paper = div().w(px(total_w + 48.)).bg(rgb(0xffffff)).shadow_md()
-            .px_6().py_5().flex().flex_col().text_color(rgb(0x111111))
+        let mut paper = div().w(px(geom.page_w())).min_h(px(geom.page_h()))
+            .flex_none().bg(rgb(0xffffff)).shadow_md()
+            .pl(px(geom.mm(geom.margin_l))).pr(px(geom.mm(geom.margin_r)))
+            .pt(px(geom.mm(geom.margin_t))).pb(px(geom.mm(geom.margin_b)))
+            .flex().flex_col().text_color(rgb(0x111111))
             .text_size(fs)
             .child(div().flex().justify_center()
-                .child(div().text_size(px(29.)).font_weight(gpui::FontWeight::BOLD)
+                .child(div().text_size(px(29. * z)).font_weight(gpui::FontWeight::BOLD)
                     .child(title)))
-            .child(div().flex().flex_wrap().gap_x_6().gap_y_1().py_2()
+            .child(div().flex().flex_wrap()
+                .gap_x(px(24. * z)).gap_y(px(4. * z)).py(px(8. * z))
                 .children(infos.iter().map(|(label, field)| {
                     div().child(format!("{label}：{}", info_val(field)))
                 })));
         // 表头
         let mut head = div().flex().border_1().border_color(rgb(0x333333));
         for (label, _, w) in &cols {
-            head = head.child(cell(label.clone(), *w, true, 42.));
+            head = head.child(cell(label.clone(), *w, true, 42. * z));
         }
         paper = paper.child(head);
         for (i, ln) in notice_lines_of(n).iter().enumerate() {
@@ -4887,12 +5283,12 @@ impl Erp {
             let rest: f32 = cols.iter().skip(3).map(|c| c.2).sum();
             paper = paper.child(div().flex().border_l_1().border_r_1().border_b_1()
                 .border_color(rgb(0x333333))
-                .child(cell("备品说明：".into(), w3, false, 30.))
+                .child(cell("备品说明：".into(), w3, false, 30. * z))
                 .child(cell(if s(n, "spare_note").is_empty() {
                     "/".into()
                 } else {
                     s(n, "spare_note")
-                }, rest, false, 30.)));
+                }, rest, false, 30. * z)));
         }
         // 文件确认部门：固定格式（技术/生产/采购/品质/财务 + 日期两行），不填写、打印签名
         let depts = ["技术部", "生产部", "采购部", "品质部", "财务部"];
@@ -4900,21 +5296,21 @@ impl Erp {
         let dept_w = (total_w - label_w) / 5.0;
         let mut confirm1 = div().flex().border_l_1().border_r_1().border_b_1()
             .border_color(rgb(0x333333))
-            .child(cell("文件确认部门：".into(), label_w, true, 60.));
+            .child(cell("文件确认部门：".into(), label_w, true, 60. * z));
         let mut confirm2 = div().flex().border_l_1().border_r_1().border_b_1()
             .border_color(rgb(0x333333))
-            .child(cell(String::new(), label_w, true, 30.));
+            .child(cell(String::new(), label_w, true, 30. * z));
         // 第一行部门名占上半、日期行在下：用两行拼（左标签跨两行视觉合并）
         for d in depts {
-            confirm1 = confirm1.child(cell(format!("{d}："), dept_w, false, 60.));
-            confirm2 = confirm2.child(cell("日期：".into(), dept_w, false, 30.));
+            confirm1 = confirm1.child(cell(format!("{d}："), dept_w, false, 60. * z));
+            confirm2 = confirm2.child(cell("日期：".into(), dept_w, false, 30. * z));
         }
         paper = paper.child(confirm1).child(confirm2);
         let check_line = |label: &str, opts: &[&str], sel: &[String]| {
             let text = opts.iter()
                 .map(|o| format!("{} {o}", if sel.iter().any(|x| x == o) { "☑" } else { "□" }))
                 .collect::<Vec<_>>().join("    ");
-            div().py_1().child(format!("{label}：  {text}"))
+            div().py(px(4. * z)).child(format!("{label}：  {text}"))
         };
         if tshow("show_payment") {
             let payment: Vec<String> = n.get("payment").and_then(|x| x.as_array())
@@ -4931,13 +5327,15 @@ impl Erp {
                 &["客户已预付", "到付", "我司承担"], &[s(n, "freight")]));
         }
         if tshow("show_sign") {
-            paper = paper.child(div().flex().gap_24().px_16().pt_3().items_center()
+            paper = paper.child(div().flex().gap(px(96. * z))
+                .px(px(64. * z)).pt(px(12. * z)).items_center()
                 .child(div().flex().items_center().gap_1().child("审核：")
                     .child(self.signature_el(&s(n, "auditor"))))
                 .child(div().flex().items_center().gap_1().child("制表：")
                     .child(self.signature_el(&s(n, "maker")))));
         }
-        paper = paper.child(div().flex().justify_between().pt_6()
+        paper = paper.child(div().flex_1())
+            .child(div().flex().justify_between().pt(px(24. * z))
             .child(div().child(company))
             .child(div().child(format!("表单编号：{form_no}"))));
         paper.into_any_element()
@@ -4978,6 +5376,13 @@ impl Erp {
                     btn_bg, 0xffffff)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.open_notice_new();
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                    })))
+                .child(self.bom_btn("wo-new-standalone".into(),
+                    "＋ 独立新建工单".into(), 0x0f766e, 0xffffff)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_wo_new();
                         window.focus(&this.focus, cx);
                         cx.notify();
                     }))));
@@ -5047,7 +5452,7 @@ impl Erp {
                 root = root.child(div().rounded_lg().bg(rgb(0xffffff)).border_1()
                     .border_color(rgb(0xe2e8f2)).p_6().flex().justify_center()
                     .child(div().text_color(rgb(0x5b6b7f))
-                        .child("暂无生产通知单，点「新建生产通知单」")));
+                        .child("暂无生产通知单，点「新建生产通知单」；也可点「独立新建工单」不经通知单直接开工单")));
             }
             Some(n) => {
                 let id = s(&n, "id");
@@ -5129,6 +5534,7 @@ impl Erp {
                 }
                 let mut lower = div().id("notice-lower").flex_1().overflow_y_scroll()
                     .flex().flex_col().gap_3()
+                    .child(self.paper_zoom_bar(cx))
                     .child(div().id("notice-paper-wrap").bg(rgb(0xe8edf2))
                         .rounded_lg().p_4().overflow_x_scroll()
                         .child(self.render_notice_paper(&n)));
@@ -5199,9 +5605,17 @@ impl Erp {
                 // 全部工单（含非通知单工单，如演示工单）
                 let mut all = div().rounded_lg().bg(rgb(0xffffff)).border_1()
                     .border_color(rgb(0xe2e8f2)).p_4().flex().flex_col().gap_2()
-                    .child(div().font_weight(gpui::FontWeight::BOLD).child(format!(
-                        "全部工单（{} 张，含非通知单工单）",
-                        rows_of(&self.data.raw, "work_orders").len())));
+                    .child(div().flex().items_center().gap_3()
+                        .child(div().font_weight(gpui::FontWeight::BOLD).child(format!(
+                            "全部工单（{} 张，含非通知单工单）",
+                            rows_of(&self.data.raw, "work_orders").len())))
+                        .child(self.bom_btn("wo-new-standalone-all".into(),
+                            "＋ 独立新建工单".into(), 0x0f766e, 0xffffff)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_wo_new();
+                                window.focus(&this.focus, cx);
+                                cx.notify();
+                            }))));
                 let mut wos: Vec<Value> = rows_of(&self.data.raw, "work_orders").to_vec();
                 wos.reverse();
                 for (i, w) in wos.iter().take(50).enumerate() {
@@ -5626,6 +6040,255 @@ impl Erp {
             .flex().items_center().justify_center().child(panel).into_any_element()
     }
 
+    /// 独立新建工单表单（不经生产通知单）：产品双栏搜索/数量/三仓库/BOM 选择
+    /// （默认/指定版本/不引用）/展开与领料方式/手工需求行/直接完工。
+    fn render_wo_new_form(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let Some(form) = self.wo_new_form.clone() else { return div().into_any_element() };
+        let whs = self.usable_warehouses();
+        let default_bom_id = if form.item_code.is_empty() {
+            String::new()
+        } else {
+            default_bom(&self.data.raw, &form.item_code)
+                .map(|b| s(&b, "id")).unwrap_or_default()
+        };
+        let mut bom_opts = vec![String::new(), "NONE".to_string()];
+        for b in rows_of(&self.data.raw, "boms") {
+            if s(b, "item_code") == form.item_code && fbool(b, "is_active") {
+                bom_opts.push(s(b, "id"));
+            }
+        }
+        let bom_label = if form.bom_choice == "NONE" {
+            "不引用 BOM（需求手工添加，可直接完工）".to_string()
+        } else if form.bom_choice.is_empty() {
+            if form.item_code.is_empty() {
+                "默认 BOM（先选产品）".to_string()
+            } else if default_bom_id.is_empty() {
+                "默认（该产品无可用 BOM，请选不引用）".to_string()
+            } else {
+                format!("默认 BOM {default_bom_id}")
+            }
+        } else {
+            format!("BOM {}", form.bom_choice)
+        };
+        let mut panel = div()
+            .w(px(1040.)).max_h(px(780.)).p_5().rounded_lg().bg(rgb(0xffffff)).shadow_lg()
+            .flex().flex_col().gap_3().overflow_hidden()
+            .child(div().text_lg().font_weight(gpui::FontWeight::BOLD)
+                .child("独立新建工单（不经生产通知单）"))
+            .child(div().text_sm().text_color(rgb(0x5b6b7f)).child(
+                "产品编码/名称双栏搜索点选；有 BOM 按所选/默认版本带需求（含损耗），无 BOM 选「不引用」后需求手工添加，也可不加物料直接完工。创建后在工单详情领料/完工，超领/超额完工/未领足完工都会拦截。"));
+        // 产品 + 数量 + BOM
+        panel = panel.child(div().flex().gap_2().items_center().flex_wrap()
+            .child(div().w(px(70.)).flex_none().text_sm().text_color(rgb(0x5b6b7f))
+                .child("生产产品 *"))
+            .child(self.se_input(Field::WoNewHead(0), &form.code_q, "输入编码片段", 180., cx))
+            .child(self.se_input(Field::WoNewHead(1), &form.name_q, "输入名称片段", 240., cx))
+            .child(div().w(px(56.)).flex_none().text_sm()
+                .child(if form.uom.is_empty() { "—".into() } else { form.uom.clone() }))
+            .child(div().text_sm().text_color(rgb(0x5b6b7f)).child("数量 *"))
+            .child(self.se_input(Field::WoNewHead(2), &form.qty, "1000", 100., cx))
+            .child(div().text_sm().text_color(rgb(0x5b6b7f)).child("BOM"))
+            .child(self.cycle_btn("wo-new-bom".into(), bom_label, 300.)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(f) = &mut this.wo_new_form {
+                        let pos = bom_opts.iter().position(|o| o == &f.bom_choice)
+                            .map(|p| (p + 1) % bom_opts.len()).unwrap_or(0);
+                        f.bom_choice = bom_opts[pos].clone();
+                    }
+                    cx.notify();
+                }))));
+        if let Some(matches) = self.picker_matches(Field::WoNewHead(0),
+            Field::WoNewHead(1), &form.code_q, &form.name_q,
+            &form.item_code, &form.item_name) {
+            panel = panel.child(self.picker_dropdown("wo-new-prod-pick", &matches, cx,
+                |this, code, name, uom, window, cx| {
+                    let has_bom = default_bom(&this.data.raw, &code).is_some();
+                    if let Some(f) = &mut this.wo_new_form {
+                        f.item_code = code.clone();
+                        f.item_name = name.clone();
+                        f.code_q = code;
+                        f.name_q = name;
+                        f.uom = uom;
+                        // 无可用 BOM 自动切不引用（界面明示，可再点 BOM 切换）
+                        f.bom_choice = if has_bom {
+                            String::new()
+                        } else {
+                            "NONE".into()
+                        };
+                    }
+                    this.focus_field = Field::WoNewHead(2);
+                    window.focus(&this.focus, cx);
+                }));
+        }
+        // 三仓库
+        let wh_row = |this: &Self, label: &str, value: &str, which: usize,
+                      cx: &mut Context<Self>| {
+            let whs = whs.clone();
+            div().flex().items_center().gap_2()
+                .child(div().w(px(110.)).flex_none().text_sm()
+                    .text_color(rgb(0x5b6b7f)).child(label.to_string()))
+                .child(this.cycle_btn(format!("wo-new-wh-{which}"),
+                    value.to_string(), 150.)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(f) = &mut this.wo_new_form {
+                            if !whs.is_empty() {
+                                let cur = match which {
+                                    0 => &mut f.source_warehouse,
+                                    1 => &mut f.wip_warehouse,
+                                    _ => &mut f.fg_warehouse,
+                                };
+                                let pos = whs.iter().position(|w| w == cur)
+                                    .map(|p| (p + 1) % whs.len()).unwrap_or(0);
+                                *cur = whs[pos].clone();
+                            }
+                        }
+                        cx.notify();
+                    })))
+        };
+        panel = panel.child(div().flex().gap_4().flex_wrap()
+            .child(wh_row(self, "源仓库（领料）", &form.source_warehouse, 0, cx))
+            .child(wh_row(self, "在制仓", &form.wip_warehouse, 1, cx))
+            .child(wh_row(self, "成品仓", &form.fg_warehouse, 2, cx)));
+        // 展开 / 领料方式 / 计划日期 / 备注
+        panel = panel.child(div().flex().gap_2().items_center().flex_wrap()
+            .child(div().id("wo-new-explode").px_3().py_1().rounded_md().text_sm()
+                .cursor_pointer()
+                .bg(if form.explode { rgb(0xdbeafe) } else { rgb(0xf1f5f9) })
+                .child(if form.explode {
+                    "☑ 多级展开到原材料"
+                } else {
+                    "□ 直接子件（半成品单独开工单）"
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(f) = &mut this.wo_new_form { f.explode = !f.explode; }
+                    cx.notify();
+                })))
+            .child(div().id("wo-new-skip").px_3().py_1().rounded_md().text_sm()
+                .cursor_pointer()
+                .bg(if form.skip_transfer { rgb(0xdbeafe) } else { rgb(0xf1f5f9) })
+                .child(if form.skip_transfer {
+                    "☑ 直接消耗源仓库（跳过领料）"
+                } else {
+                    "□ 先领料到在制仓（标准）"
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(f) = &mut this.wo_new_form {
+                        f.skip_transfer = !f.skip_transfer;
+                    }
+                    cx.notify();
+                })))
+            .child(div().text_sm().text_color(rgb(0x5b6b7f)).child("计划开始"))
+            .child(self.se_input(Field::WoNewHead(3), &form.planned_start,
+                "YYYY-MM-DD", 120., cx))
+            .child(div().text_sm().text_color(rgb(0x5b6b7f)).child("计划结束"))
+            .child(self.se_input(Field::WoNewHead(4), &form.planned_end,
+                "YYYY-MM-DD", 120., cx))
+            .child(div().text_sm().text_color(rgb(0x5b6b7f)).child("备注"))
+            .child(self.se_input(Field::WoNewHead(5), &form.description,
+                "备注（可选）", 180., cx)));
+        // 手工需求行
+        panel = panel.child(div().flex().gap_2().items_center()
+            .child(div().font_weight(gpui::FontWeight::BOLD)
+                .child("手工需求物料（可选）"))
+            .child(div().text_sm().text_color(rgb(0x5b6b7f)).child(
+                "无 BOM 时在此添加；有 BOM 时为追加需求。空行跳过，不加物料可直接完工。")));
+        let mut lines_div = div().id("wo-new-lines").flex().flex_col().gap_2()
+            .max_h(px(240.)).overflow_y_scroll();
+        for (i, l) in form.lines.iter().enumerate() {
+            let whs2 = whs.clone();
+            let row = div().flex().gap_2().items_center().text_sm()
+                .child(self.se_input(Field::WoNewLine(i, 0), &l.code_q,
+                    "物料编码片段", 180., cx))
+                .child(self.se_input(Field::WoNewLine(i, 1), &l.name_q,
+                    "物料名称片段", 240., cx))
+                .child(div().w(px(56.)).flex_none()
+                    .child(if l.uom.is_empty() { "—".into() } else { l.uom.clone() }))
+                .child(self.se_input(Field::WoNewLine(i, 2), &l.qty, "需求数量", 110., cx))
+                .child(self.cycle_btn(format!("wo-new-line-wh-{i}"),
+                    l.source_warehouse.clone(), 140.)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(f) = &mut this.wo_new_form {
+                            if let Some(line) = f.lines.get_mut(i) {
+                                if !whs2.is_empty() {
+                                    let pos = whs2.iter()
+                                        .position(|w| w == &line.source_warehouse)
+                                        .map(|p| (p + 1) % whs2.len()).unwrap_or(0);
+                                    line.source_warehouse = whs2[pos].clone();
+                                }
+                            }
+                        }
+                        cx.notify();
+                    })))
+                .child(self.bom_btn(format!("wo-new-line-del-{i}"), "删行".into(),
+                    0xfee2e2, 0xb91c1c)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(f) = &mut this.wo_new_form {
+                            if f.lines.len() > 1 { f.lines.remove(i); }
+                        }
+                        cx.notify();
+                    })));
+            lines_div = lines_div.child(row);
+            if let Some(matches) = self.picker_matches(Field::WoNewLine(i, 0),
+                Field::WoNewLine(i, 1), &l.code_q, &l.name_q,
+                &l.item_code, &l.item_name) {
+                lines_div = lines_div.child(self.picker_dropdown(
+                    &format!("wo-new-pick-{i}"), &matches, cx,
+                    move |this, code, name, uom, window, cx| {
+                        if let Some(f) = &mut this.wo_new_form {
+                            if let Some(line) = f.lines.get_mut(i) {
+                                line.item_code = code.clone();
+                                line.item_name = name.clone();
+                                line.code_q = code;
+                                line.name_q = name;
+                                line.uom = uom;
+                            }
+                        }
+                        this.focus_field = Field::WoNewLine(i, 2);
+                        window.focus(&this.focus, cx);
+                    }));
+            }
+        }
+        panel = panel.child(lines_div);
+        panel = panel.child(div().flex().gap_3().items_center()
+            .child(self.bom_btn("wo-new-add-line".into(), "＋ 添加需求行".into(),
+                0xe8eef7, 0x17233a)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(f) = &mut this.wo_new_form {
+                        let src = f.source_warehouse.clone();
+                        f.lines.push(WoNewLineUi { qty: "1".into(),
+                            source_warehouse: src, ..Default::default() });
+                    }
+                    cx.notify();
+                }))));
+        if !form.error.is_empty() {
+            panel = panel.child(div().text_sm().text_color(rgb(0xdc2626))
+                .child(form.error.clone()));
+        }
+        panel = panel.child(div().flex().gap_2().justify_end().flex_wrap()
+            .child(div().id("wo-new-cancel").px_4().py_2().rounded_md()
+                .bg(rgb(0xe8eef7)).cursor_pointer().child("取消")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.wo_new_form = None;
+                    this.focus_field = Field::Search;
+                    cx.notify();
+                })))
+            .child(div().id("wo-new-finish").px_4().py_2().rounded_md()
+                .bg(rgb(0xe8eef7)).cursor_pointer()
+                .child("创建并直接完工（无需求/直接消耗）")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.submit_wo_new(true);
+                    cx.notify();
+                })))
+            .child(div().id("wo-new-submit").px_5().py_2().rounded_md()
+                .bg(rgb(0x0f766e)).text_color(rgb(0xffffff)).cursor_pointer()
+                .child("创建工单")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.submit_wo_new(false);
+                    cx.notify();
+                }))));
+        div().absolute().inset_0().bg(gpui::rgba(0x0f1c2e88))
+            .flex().items_center().justify_center().child(panel).into_any_element()
+    }
     fn render_generate_form(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let Some(form) = self.gen_form.clone() else { return div().into_any_element() };
         let whs = self.usable_warehouses();
@@ -6864,16 +7527,18 @@ impl Render for Erp {
                 "操作人：{}",
                 if self.operator.is_empty() { "（未设密码）" } else { &self.operator }
             )))
-            .child(div().px_2().text_xs().text_color(rgb(0x8fa6c4)).child("GPUI v0.7.0 模板/导出/备份"));
+            .child(div().px_2().text_xs().text_color(rgb(0x8fa6c4)).child("GPUI v0.8.0 独立工单/纸面缩放"));
         let content = match nav {
             0 => self.render_dashboard().into_any_element(),
             4 => self.render_boms(cx),
             5 => self.render_notices(cx),
-            10 if self.basic_tab == 2 => self.render_templates(cx),
-            11 => self.render_settings(cx),
+            10 if self.basic_tab == 2 => self.render_templates_wrapped(cx),
+            11 => self.render_settings_wrapped(cx),
             _ => self.render_module(cx),
         };
-        let form_overlay = if self.notice_form.is_some() {
+        let form_overlay = if self.wo_new_form.is_some() {
+            Some(self.render_wo_new_form(cx))
+        } else if self.notice_form.is_some() {
             Some(self.render_notice_form(cx))
         } else if self.gen_form.is_some() {
             Some(self.render_generate_form(cx))
@@ -7705,6 +8370,139 @@ mod tests {
     }
 
     #[test]
+    fn standalone_wo_flow() {
+        // 独立新建工单（不经生产通知单）+ 纸面 mm 几何 + 种子引导文案
+        let (mut raw, mut counters) = wo_synth();
+        let fg_bom = save_bom(&mut raw, None, None, &bi("FG", "", true, vec![
+            bl("RM-A", 2.0, 0.0, "原材料仓", ""),
+            bl("BOX", 0.04, 0.0, "包材仓", ""),
+        ])).unwrap();
+        finalize_bom(&mut raw, &fg_bom).unwrap();
+        // 升版 v2（非默认）：可选指定版本
+        let fg_bom2 = save_bom(&mut raw, None, Some(&fg_bom),
+            &bi("FG", "", false, vec![bl("RM-A", 3.0, 0.0, "原材料仓", "")])).unwrap();
+        create_stock_entry(&mut raw, &mut counters, "Material Receipt", "期初", &[
+            line("RM-A", 500.0, "", "原材料仓", ""),
+            line("BOX", 50.0, "", "包材仓", ""),
+            line("RM-B", 100.0, "", "原材料仓", ""),
+        ]).unwrap();
+        let base = WoCreateInput {
+            source_warehouse: "原材料仓".into(), wip_warehouse: "在制仓".into(),
+            fg_warehouse: "成品仓".into(), planned_start: today_str(),
+            ..Default::default()
+        };
+        // 1) 默认 BOM + 手工追加需求行：无通知单关联，领料→完工走现有流程
+        let wo1 = create_standalone_work_order(&mut raw, &mut counters,
+            &WoCreateInput { production_item: "FG".into(), qty: 10.0,
+                description: "独立工单".into(), ..base.clone() },
+            &[("RM-B".into(), 5.0, "原材料仓".into())]).unwrap();
+        let w1 = wo_of(&raw, &wo1);
+        assert_eq!(s(&w1, "bom_id"), fg_bom, "默认 BOM");
+        assert!(s(&w1, "notice_id").is_empty(), "不经生产通知单");
+        assert_eq!(fnum(&wo_item(&raw, &wo1, "RM-A"), "required_qty"), 20.0);
+        assert_eq!(fnum(&wo_item(&raw, &wo1, "RM-B"), "required_qty"), 5.0,
+            "手工追加需求行");
+        // 超领拦截
+        let items = wo_items_of(&w1);
+        let idx_rmb = items.iter().position(|v| s(v, "item_code") == "RM-B").unwrap();
+        assert!(transfer_material(&mut raw, &mut counters, &wo1,
+            &[(idx_rmb, 6.0)]).unwrap_err().contains("超过未领需求"));
+        let lines: Vec<(usize, f64)> = items.iter().enumerate()
+            .map(|(i, v)| (i, fnum(v, "required_qty"))).collect();
+        transfer_material(&mut raw, &mut counters, &wo1, &lines).unwrap();
+        // 超额完工拦截（工单 10，完工 11）
+        assert!(finish_work_order(&mut raw, &mut counters, &wo1, 11.0, "", "")
+            .unwrap_err().contains("超过工单剩余"));
+        finish_work_order(&mut raw, &mut counters, &wo1, 10.0, "FG-SA-1", "").unwrap();
+        assert_eq!(s(&wo_of(&raw, &wo1), "status"), "Completed");
+        assert_eq!(bin_qty(&raw, "FG", "成品仓", "FG-SA-1"), 10.0);
+        assert_eq!(bin_qty(&raw, "RM-B", "在制仓", ""), 0.0, "手工需求已消耗");
+
+        // 2) 指定 BOM 版本 v2
+        let wo2 = create_standalone_work_order(&mut raw, &mut counters,
+            &WoCreateInput { production_item: "FG".into(), qty: 2.0,
+                bom_id: fg_bom2.clone(), ..base.clone() }, &[]).unwrap();
+        assert_eq!(s(&wo_of(&raw, &wo2), "bom_id"), fg_bom2, "所选 BOM 版本");
+        assert_eq!(fnum(&wo_item(&raw, &wo2, "RM-A"), "required_qty"), 6.0);
+        delete_work_order(&mut raw, &wo2).unwrap();
+
+        // 3) 无 BOM 产品：默认选择报错提示不引用；不引用+手工需求→领料完工
+        assert!(create_standalone_work_order(&mut raw, &mut counters,
+            &WoCreateInput { production_item: "FG2".into(), qty: 4.0,
+                ..base.clone() }, &[])
+            .unwrap_err().contains("不引用 BOM"));
+        let wo3 = create_standalone_work_order(&mut raw, &mut counters,
+            &WoCreateInput { production_item: "FG2".into(), qty: 4.0,
+                no_bom: true, ..base.clone() },
+            &[("RM-B".into(), 8.0, String::new())]).unwrap();
+        assert!(fbool(&wo_of(&raw, &wo3), "no_bom"));
+        assert_eq!(s(&wo_item(&raw, &wo3, "RM-B"), "source_warehouse"),
+            "原材料仓", "手工行源仓库空=工单源仓库");
+        transfer_material(&mut raw, &mut counters, &wo3, &[(0, 8.0)]).unwrap();
+        finish_work_order(&mut raw, &mut counters, &wo3, 4.0, "FG2-SA-1", "").unwrap();
+        assert_eq!(s(&wo_of(&raw, &wo3), "status"), "Completed");
+
+        // 4) 不引用 BOM 且不加物料直接完工
+        let wo4 = create_standalone_work_order(&mut raw, &mut counters,
+            &WoCreateInput { production_item: "FG2".into(), qty: 3.0,
+                no_bom: true, ..base.clone() }, &[]).unwrap();
+        assert!(wo_items_of(&wo_of(&raw, &wo4)).is_empty());
+        finish_work_order(&mut raw, &mut counters, &wo4, 3.0, "FG2-SA-2", "").unwrap();
+        assert_eq!(bin_qty(&raw, "FG2", "成品仓", "FG2-SA-2"), 3.0);
+
+        // 5) 手工行校验失败整单回滚（物料不存在/数量 0/仓库不可用/产品不存在/数量 0）
+        let wo_count = rows_of(&raw, "work_orders").len();
+        for manual in [
+            vec![("NOPE".to_string(), 1.0, String::new())],
+            vec![("RM-B".to_string(), 0.0, String::new())],
+            vec![("RM-B".to_string(), 1.0, "不存在仓".to_string())],
+        ] {
+            assert!(create_standalone_work_order(&mut raw, &mut counters,
+                &WoCreateInput { production_item: "FG2".into(), qty: 1.0,
+                    no_bom: true, ..base.clone() }, &manual).is_err());
+        }
+        assert!(create_standalone_work_order(&mut raw, &mut counters,
+            &WoCreateInput { production_item: "NOPE".into(), qty: 1.0,
+                no_bom: true, ..base.clone() }, &[]).is_err());
+        assert!(create_standalone_work_order(&mut raw, &mut counters,
+            &WoCreateInput { production_item: "FG2".into(), qty: 0.0,
+                no_bom: true, ..base.clone() }, &[]).is_err());
+        assert_eq!(rows_of(&raw, "work_orders").len(), wo_count,
+            "校验失败不落半单");
+
+        // 6) 纸面 mm 几何：A4横向 297×210mm、默认边距 5/5/5/10、100% 真比例
+        let tpl = template_of(&raw, "bom");
+        let g = paper_geom(&tpl, 1.0);
+        assert_eq!((g.page_w_mm, g.page_h_mm), (297.0, 210.0));
+        assert!((g.page_w() - 297.0 * MM_PX).abs() < 0.01);
+        assert!((g.content_w_mm() - 287.0).abs() < 1e-9);
+        let widths = g.col_widths(&[5.1, 14.4, 47.6, 9.6, 11.3, 12.0]);
+        let total: f32 = widths.iter().sum();
+        assert!((total - g.content_w()).abs() < 0.5, "列宽合计=内容区 {total}");
+        assert!((widths[2] - g.mm(287.0 * 47.6 / 100.0)).abs() < 0.01,
+            "名称列按 mm 比例");
+        // 缩放档等比；列宽总和 <100 只占相应比例（同 PDF 口径）
+        let g70 = paper_geom(&tpl, 0.7);
+        assert!((g70.page_w() - g.page_w() * 0.7).abs() < 0.01);
+        let half: f32 = g.col_widths(&[25.0, 25.0]).iter().sum();
+        assert!((half - g.content_w() * 0.5).abs() < 0.5);
+        // 针式页面 + 自定义边距
+        let pin = serde_json::json!({"page_size": "针式190×140",
+            "margin_left": 10, "margin_right": 10,
+            "margin_top": 5, "margin_bottom": 5});
+        let gp = paper_geom(&pin, 1.3);
+        assert_eq!((gp.page_w_mm, gp.page_h_mm), (190.0, 140.0));
+        assert!((gp.content_w_mm() - 170.0).abs() < 1e-9);
+        assert!((gp.page_w() - 190.0 * MM_PX * 1.3).abs() < 0.01);
+
+        // 7) 无种子引导：放种子到 exe 同目录/完整 zip/已有库不覆盖
+        let guide = seed_missing_guidance(
+            std::path::Path::new("qd_erp_seed.db"), true);
+        assert!(guide.contains("exe 同目录") && guide.contains("完整")
+            && guide.contains("不会被覆盖"), "{guide}");
+    }
+
+    #[test]
     fn wo_flow_db() {
         // QD_ERP_DB 指向种子库副本：通知单→生成工单→领料→分批完工落库后重读核对，
         // 之后 Go 版打开同一测试库应能读到通知单/工单/台账（见交付说明）。
@@ -7977,7 +8775,7 @@ mod tests {
         ]);
         let alerts = dashboard_alerts(&araw, "2026-12-31");
         assert_eq!(alerts.low.len(), 1);
-        assert_eq!(alerts.expiring.len(), 2, "30天内临期+过期，远期不报");
+        assert_eq!(alerts.expiring.len(), 3, "90天内临期+过期（同Go版）");
         assert!(alerts.expiring.iter().any(|e| e.2 == "B-OLD" && e.6));
         assert!(alerts.expiring.iter().any(|e| e.2 == "B-SOON" && !e.6));
         assert_eq!(alerts.equip.len(), 2, "校准临期+保养过期，报废除外");
