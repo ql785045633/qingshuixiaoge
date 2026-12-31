@@ -524,6 +524,39 @@ fn tpl_heads(tpl: &Value, fallback: &[&str]) -> Vec<String> {
 /// 模板栏目文字/列宽/标题/表单编号/页面大小/边距/行高同步。logo 运行时读
 /// exe/db 同目录 logo.png 嵌入 drawing/media 锚 A1:B3（同 Go 版）；无
 /// logo.png 时 A1:B3 合并区回退文字抬头「荃鼎医疗」（同 PDF 纸面）。
+/// 通用列表导出 Excel：表头粗体底色、列宽、冻结首行、筛选、无金额列。
+pub(crate) fn build_list_xlsx(title: &str, heads: &[String], widths: &[f64],
+                              rows: &[Vec<String>]) -> Vec<u8> {
+    let mut sheet = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetPr><pageSetUpPr fitToPage=\"1\"/></sheetPr><sheetViews><sheetView workbookViewId=\"0\"><pane ySplit=\"1\" topLeftCell=\"A2\" activePane=\"bottomLeft\" state=\"frozen\"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight=\"15\"/><cols>");
+    for (i, w) in widths.iter().enumerate() {
+        sheet.push_str(&format!("<col min=\"{}\" max=\"{}\" width=\"{}\" customWidth=\"1\"/>", i + 1, i + 1, w));
+    }
+    sheet.push_str("</cols><sheetData>");
+    sheet.push_str("<row r=\"1\" ht=\"20\" customHeight=\"1\">");
+    for (i, h) in heads.iter().enumerate() {
+        sheet.push_str(&xlsx_cell(&format!("{}1", col_letter(i)), 1, h));
+    }
+    sheet.push_str("</row>");
+    for (r, row) in rows.iter().enumerate() {
+        sheet.push_str(&format!("<row r=\"{}\">", r + 2));
+        for (i, v) in row.iter().enumerate() {
+            sheet.push_str(&xlsx_cell(&format!("{}{}", col_letter(i), r + 2), 0, v));
+        }
+        sheet.push_str("</row>");
+    }
+    sheet.push_str("</sheetData>");
+    if !heads.is_empty() {
+        sheet.push_str(&format!("<autoFilter ref=\"A1:{}{}\"/>",
+            col_letter(heads.len() - 1), rows.len() + 1));
+    }
+    sheet.push_str("<pageMargins left=\"0.3\" right=\"0.3\" top=\"0.4\" bottom=\"0.4\" header=\"0.1\" footer=\"0.1\"/><pageSetup paperSize=\"9\" orientation=\"landscape\" fitToWidth=\"1\" fitToHeight=\"0\"/></worksheet>");
+    let styles = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><fonts count=\"2\"><font><sz val=\"10\"/><name val=\"微软雅黑\"/><family val=\"2\"/><charset val=\"134\"/></font><font><b/><sz val=\"10\"/><name val=\"微软雅黑\"/><family val=\"2\"/><charset val=\"134\"/></font></fonts><fills count=\"3\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill><fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFF2F4F7\"/></patternFill></fill></fills><borders count=\"2\"><border/><border><left style=\"thin\"/><right style=\"thin\"/><top style=\"thin\"/><bottom style=\"thin\"/></border></borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><cellXfs count=\"2\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"1\" applyBorder=\"1\"><alignment vertical=\"center\"/></xf><xf numFmtId=\"0\" fontId=\"1\" fillId=\"2\" borderId=\"1\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\"><alignment horizontal=\"center\" vertical=\"center\"/></xf></cellXfs></styleSheet>";
+    let workbook = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"{}\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>",
+        xml_esc(title));
+    xlsx_package(&sheet, styles, &workbook)
+}
 pub(crate) fn build_bom_xlsx(raw: &HashMap<String, Vec<Value>>, bom: &Value) -> Vec<u8> {
     let logo = read_logo_png();
     build_bom_xlsx_with_logo(raw, bom, logo.as_deref())
@@ -3107,6 +3140,20 @@ impl Erp {
             Err(e) => self.notice = e,
         }
     }
+    pub(crate) fn export_module_xlsx(&mut self) {
+        if !self.perm_ok("export", "导出") { return; }
+        let Some(module) = self.current_module().cloned() else { return };
+        let heads: Vec<String> = module.cols.iter().map(|(n, _)| n.to_string()).collect();
+        let widths: Vec<f64> = module.cols.iter().map(|(_, w)| (*w as f64 / 7.0).max(10.0)).collect();
+        let rows: Vec<Vec<String>> = self.filtered.iter()
+            .filter_map(|i| module.rows.get(*i)).map(|r| r.cells.clone()).collect();
+        let bytes = build_list_xlsx(module.title, &heads, &widths, &rows);
+        let name = format!("{}.xlsx", module.title.replace(['/', ' '], "_"));
+        match write_export_file(&name, &bytes) {
+            Ok(path) => self.notice = format!("已导出 Excel 到 {}（{} 行）", path.display(), rows.len()),
+            Err(e) => self.notice = e,
+        }
+    }
     pub(crate) fn export_csv_file(&mut self, kind: &str) {
         if !self.perm_ok("export", "导出") { return; }
         let data = export_csv(&self.data.raw, kind);
@@ -3242,7 +3289,7 @@ impl Erp {
 
 impl Erp {
     /// 仪表台：结存/工单进度/低库存/临期过期批次/设备校准保养预警/仓库分布/最近台账。
-    pub(crate) fn render_dashboard(&self) -> impl IntoElement {
+    pub(crate) fn render_dashboard(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let raw = &self.data.raw;
         let alerts = dashboard_alerts(raw, &today_str());
         let bins = bins_with_reserved(raw);
@@ -3347,11 +3394,49 @@ impl Erp {
                             format!("临期/过期批次 {} 条 · 设备到期 {} 项",
                                     alerts.expiring.len(), alerts.equip.len()),
                             !alerts.low.is_empty())))
+            .child({
+                let missing: Vec<(String, String)> = rows_of(raw, "equipment").iter()
+                    .filter(|e| s(e, "status") != "报废"
+                        && s(e, "next_calibration").is_empty() && s(e, "next_maint").is_empty())
+                    .map(|e| (s(e, "code"), s(e, "name"))).collect();
+                let mut eq = div().flex().flex_col().gap_2().rounded_lg()
+                    .bg(rgb(0xfffbeb)).border_1().border_color(rgb(0xf59e0b)).p_4()
+                    .child(div().flex().items_center().gap_3()
+                        .child(div().font_weight(gpui::FontWeight::BOLD).text_lg()
+                            .child(format!("设备校验预警（校准/保养 30 天内到期 {} 项）", alerts.equip.len())))
+                        .child(div().id("dash-equip-go").px_3().py_1().rounded_md()
+                            .bg(rgb(0x2563eb)).text_color(rgb(0xffffff)).cursor_pointer()
+                            .text_sm().child("去设备管理")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.nav = 9;
+                                this.search.clear();
+                                this.refilter();
+                                window.focus(&this.focus, cx);
+                                cx.notify();
+                            }))));
+                if alerts.equip.is_empty() {
+                    eq = eq.child(div().text_color(rgb(0x166534))
+                        .child("30 天内没有设备校准/保养到期"));
+                }
+                for (code, name, kind, date, expired) in alerts.equip.iter().take(30) {
+                    eq = eq.child(div().flex().items_center().gap_2().text_sm()
+                        .child(pill(if *expired { "已过期" } else { "30天内到期" }, *expired))
+                        .child(div().child(format!("{code} {name} · {kind}到期 {date}"))));
+                }
+                if !missing.is_empty() {
+                    eq = eq.child(div().text_sm().text_color(rgb(0x92400e)).child(format!(
+                        "另有 {} 台设备无上次校准/保养日期，预警无法启动，请到设备管理补填：{}",
+                        missing.len(),
+                        missing.iter().take(10).map(|(c, n)| format!("{c} {n}"))
+                            .collect::<Vec<_>>().join("、"))));
+                }
+                eq
+            })
             .child(wh_panel)
             .child(todo)
             .child(recent)
             .child(div().text_sm().text_color(rgb(0x5b6b7f)).child(format!(
-                "与 Go 版共用数据库 {}。GPUI v0.8.0 全模块可写：主数据/批次/库存单据/BOM/通知单/工单/表单模板，Excel 与 PDF 导出打印、CSV 导入导出、备份恢复、仪表台预警（临期 90 天、设备到期 30 天）。",
+                "与 Go 版共用数据库 {}。GPUI v0.8.1 全模块可写：主数据/批次/库存单据/BOM/通知单/工单/表单模板，Excel 与 PDF 导出打印、CSV 导入导出、备份恢复、仪表台预警（临期 90 天、设备到期 30 天）。",
                 self.data.db_path)))
     }
 }

@@ -276,9 +276,9 @@ fn load_data() -> Data {
     // 物料
     d.modules[1] = Some(Module {
         title: "物料",
-        cols: vec![("物料编码", 170.), ("物料名称", 430.), ("单位", 70.), ("物料组", 130.), ("类别", 130.), ("规格", 180.)],
+        cols: vec![("物料编码", 170.), ("物料名称", 430.), ("单位", 70.), ("物料组", 160.), ("规格", 220.)],
         rows: Rc::new(all["items"].iter().map(|v| row_key(vec![
-            s(v, "code"), s(v, "name"), s(v, "uom"), s(v, "group"), s(v, "category"), s(v, "spec"),
+            s(v, "code"), s(v, "name"), s(v, "uom"), s(v, "group"), s(v, "spec"),
         ], v.get("disabled").and_then(|x| x.as_bool()).unwrap_or(false), s(v, "code"))).collect()),
     });
     // 仓库
@@ -774,6 +774,13 @@ impl Erp {
     fn on_key(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         // 文本输入（含中文 IME 组字提交）走 EntityInputHandler，这里只处理功能键
         match ev.keystroke.key.as_str() {
+            "escape" => {
+                if self.dropdown.is_some() {
+                    self.dropdown = None;
+                } else {
+                    self.close_top_modal();
+                }
+            }
             "backspace" => {
                 if self.marked_range.is_none() {
                     self.field_text().pop();
@@ -840,6 +847,25 @@ impl Erp {
     }
 
 
+    fn close_top_modal(&mut self) {
+        if self.wo_new_form.is_some() { self.wo_new_form = None; }
+        else if self.notice_form.is_some() { self.notice_form = None; }
+        else if self.gen_form.is_some() { self.gen_form = None; }
+        else if self.wo_detail.is_some() { self.wo_detail = None; }
+        else if self.bom_form.is_some() { self.bom_form = None; }
+        else if self.bom_copy.is_some() { self.bom_copy = None; }
+        else if self.bom_explode.is_some() { self.bom_explode = None; }
+        else if self.form.is_some() { self.form = None; }
+        else if self.se_form.is_some() { self.se_form = None; }
+        else if self.se_detail.is_some() { self.se_detail = None; }
+        self.focus_field = Field::Search;
+    }
+    fn any_modal(&self) -> bool {
+        self.wo_new_form.is_some() || self.notice_form.is_some() || self.gen_form.is_some()
+            || self.wo_detail.is_some() || self.bom_form.is_some() || self.bom_copy.is_some()
+            || self.bom_explode.is_some() || self.form.is_some() || self.se_form.is_some()
+            || self.se_detail.is_some()
+    }
     fn open_dropdown(&mut self, title: &str, options: Vec<(String, String)>,
                      on_pick: impl Fn(&mut Erp, String) + 'static) {
         self.dropdown = Some((title.to_string(), options, Rc::new(on_pick)));
@@ -985,7 +1011,6 @@ impl Erp {
                 ff("name", "物料名称 *", g("name")),
                 ffo("group", "物料组", if g("group").is_empty() { "原材料".into() } else { g("group") },
                     self.distinct("items", "group")),
-                ffo("category", "物料类别", g("category"), self.distinct("items", "category")),
                 ffo("uom", "单位", if g("uom").is_empty() { "个".into() } else { g("uom") },
                     self.distinct("items", "uom")),
                 ff("spec", "规格", g("spec")),
@@ -1156,7 +1181,7 @@ impl Erp {
                 }
                 set(&mut obj, "name", Value::String(name));
                 set(&mut obj, "group", Value::String(if get("group").is_empty() { "原材料".into() } else { get("group") }));
-                set(&mut obj, "category", Value::String(get("category")));
+                set(&mut obj, "category", Value::String(if get("group").is_empty() { "原材料".into() } else { get("group") })); // 类别与物料组合并，同步写 category 兼容 Go 版
                 set(&mut obj, "uom", Value::String(if get("uom").is_empty() { "个".into() } else { get("uom") }));
                 set(&mut obj, "spec", Value::String(get("spec")));
                 if let Ok(n) = get("min_stock").parse::<f64>() {
@@ -1788,12 +1813,16 @@ impl Erp {
             .flex_col()
             .gap_3()
             .overflow_hidden()
-            .child(div().text_lg().font_weight(gpui::FontWeight::BOLD).child(form.title.clone()));
+            .child(div().flex().items_center().justify_between()
+                .child(div().text_lg().font_weight(gpui::FontWeight::BOLD).child(form.title.clone()))
+                .child(div().text_sm().text_color(rgb(0x5b6b7f)).child("右上角 × / Esc 关闭")));
+        let mut body = div().id("form-body-scroll").flex_1().overflow_y_scroll()
+            .flex().flex_col().gap_3();
         for (i, f) in form.fields.iter().enumerate() {
             if !f.options.is_empty() {
                 let cur = f.value.clone();
                 let opts = f.options.clone();
-                panel = panel.child(
+                body = body.child(
                     div().flex().items_center().gap_3()
                         .child(div().w(px(150.)).flex_none().text_sm().text_color(rgb(0x5b6b7f)).child(f.label))
                         .child(
@@ -1821,7 +1850,7 @@ impl Erp {
                 } else {
                     f.value.clone()
                 };
-                panel = panel.child(
+                body = body.child(
                     div().flex().items_center().gap_3()
                         .child(div().w(px(150.)).flex_none().text_sm().text_color(rgb(0x5b6b7f)).child(f.label))
                         .child(div().flex_1().child(self.input_box(field, "", &value, "", cx))),
@@ -1864,10 +1893,11 @@ impl Erp {
                                     cx.notify();
                                 })));
                     }
-                    panel = panel.child(dd);
+                    body = body.child(dd);
                 }
             }
         }
+        panel = panel.child(body);
         if !form.error.is_empty() {
             panel = panel.child(div().text_sm().text_color(rgb(0xdc2626)).child(form.error.clone()));
         }
@@ -1890,7 +1920,7 @@ impl Erp {
                     cx.notify();
                 })))
             .child(div().id("form-save").px_5().py_2().rounded_md().bg(rgb(0x2563eb))
-                .text_color(rgb(0xffffff)).cursor_pointer().child("保存")
+                .text_color(rgb(0xffffff)).cursor_pointer().child("保存修改")
                 .on_click(cx.listener(|this, _, _, cx| { this.save_form(); cx.notify(); })));
         panel = panel.child(foot);
         div()
@@ -1984,7 +2014,7 @@ impl Erp {
                     .child(div().text_sm().text_color(rgb(0x5b6b7f)).child(format!(
                         "共 {total} 条{}",
                         if self.nav == 6 { " · 点行看明细/冲销" }
-                        else if self.writable().is_some() { " · 点行编辑" }
+                        else if self.writable().is_some() { " · 点行或「修改」编辑" }
                         else { " · 只读" }
                     )))
                     .when(self.writable().is_some(), |d| {
@@ -2005,6 +2035,19 @@ impl Erp {
                                 })),
                         )
                     })
+                    .child(
+                        div()
+                            .id("module-export-xlsx")
+                            .px_4().py_1().rounded_md()
+                            .bg(rgb(0xe8eef7))
+                            .text_color(rgb(0x17233a))
+                            .cursor_pointer()
+                            .child("导出 Excel")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.export_module_xlsx();
+                                cx.notify();
+                            })),
+                    )
                     .when([1usize, 7, 8].contains(&self.nav), |d| {
                         let kind = match self.nav {
                             1 => "items.csv", 7 => "bin.csv", _ => "ledger.csv",
@@ -2135,6 +2178,10 @@ impl Erp {
                                             .text_ellipsis()
                                             .child(text.clone())
                                     }))
+                                    .when(can_edit, |d| d.child(
+                                        div().px_3().py_1().rounded_md().flex_none()
+                                            .bg(rgb(0xdbeafe)).text_color(rgb(0x1d4ed8))
+                                            .child(if nav_now == 6 { "明细" } else { "修改" })))
                             })
                             .collect()
                     },
@@ -3569,7 +3616,7 @@ impl Erp {
         // 上栏：产品清单
         let cols: Vec<(&str, f32)> = vec![
             ("#", 44.), ("产品编码", 190.), ("产品名称", 370.), ("规格型号", 180.),
-            ("物料类别", 150.), ("版本", 80.), ("状态", 90.),
+            ("物料组", 150.), ("版本", 80.), ("状态", 90.),
         ];
         let cell = |text: String, w: f32| div().w(px(w)).flex_none().pr_2()
             .whitespace_nowrap().overflow_hidden().text_ellipsis().child(text);
@@ -7588,7 +7635,7 @@ impl Render for Erp {
             )))
             .child(div().px_2().text_xs().text_color(rgb(0x8fa6c4)).child("GPUI v0.8.1 输入/下拉修复"));
         let content = match nav {
-            0 => self.render_dashboard().into_any_element(),
+            0 => self.render_dashboard(cx).into_any_element(),
             4 => self.render_boms(cx),
             5 => self.render_notices(cx),
             10 if self.basic_tab == 2 => self.render_templates_wrapped(cx),
@@ -7625,6 +7672,16 @@ impl Render for Erp {
                     .child(div().flex_1().h_full().p_5().child(content)),
             )
             .children(form_overlay)
+            .when(self.any_modal(), |d| d.child(
+                div().id("modal-close-x").absolute().top_3().right_4()
+                    .w(px(36.)).h(px(36.)).rounded_md().bg(rgb(0xfee2e2))
+                    .text_color(rgb(0xb91c1c)).flex().items_center().justify_center()
+                    .cursor_pointer().text_lg().child("×")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_top_modal();
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                    }))))
             .children(self.render_dropdown(cx))
             .into_any_element()
     }
