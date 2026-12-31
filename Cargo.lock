@@ -3604,7 +3604,7 @@ checksum = "740e594f0899d249fa3a476bb2bdb6e1854ab64aa7729113a19b16db138a0a1c"
 
 [[package]]
 name = "qd-erp-gpui"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "gpui",
  "gpui_platform",
