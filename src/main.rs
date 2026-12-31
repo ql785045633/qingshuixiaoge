@@ -1,4 +1,4 @@
-// 荃鼎制造库存 ERP — Rust + GPUI 原生版 v0.8.1（补齐批 B：logo/独立工单/纸面 mm 缩放/导出目录/种子引导）
+// 荃鼎制造库存 ERP — Rust + GPUI 原生版 v0.8.2（页边距/模板参数三处生效）
 // 与 Go 版共用 qd_erp.db（每集合一张表 k/v JSON 行）。
 // v0.6.0：主数据/批次/库存单据/BOM 可写 + 生产通知单/工单全流程（照 Go 版，台账只追加）。
 // v0.8.0：四张表单模板上下两栏编辑（参数锁定）、通知单/BOM Excel 导出与 PDF 打印、
@@ -53,6 +53,7 @@ struct Module {
 struct Data {
     modules: Vec<Option<Module>>, // 与 NAV 对齐，0 仪表台 / 11 设置为 None
     basic: Vec<Module>,           // 人员 / 客户
+    equip: Vec<Module>,           // 设备：生产设备 / 检验设备双标签
     counts: Vec<(String, usize)>,
     people: Vec<(String, String, bool)>,
     perms: HashMap<String, Vec<String>>,
@@ -95,6 +96,10 @@ impl PaperGeom {
         (self.page_w_mm - self.margin_l - self.margin_r).max(10.0)
     }
     fn content_w(&self) -> f32 { self.mm(self.content_w_mm()) }
+    fn content_h_mm(&self) -> f64 {
+        (self.page_h_mm - self.margin_t - self.margin_b).max(10.0)
+    }
+    fn content_h(&self) -> f32 { self.mm(self.content_h_mm()) }
     /// 模板列宽% -> px（mm 比例：内容区 mm × 列宽% / 归一分母）。
     fn col_widths(&self, pcts: &[f64]) -> Vec<f32> {
         let sum: f64 = pcts.iter().filter(|p| **p > 0.0).sum();
@@ -116,6 +121,32 @@ fn paper_geom(tpl: &Value, zoom: f32) -> PaperGeom {
         page_w_mm, page_h_mm, margin_l, margin_r, margin_t, margin_b,
         zoom: if zoom > 0.0 { zoom } else { 1.0 },
     }
+}
+
+/// 纸面外壳：外框=整页 mm，内层内容区按页边距显式定位（左/上偏移 +
+/// 内容宽高），不靠 padding 撑——改边距时内容区位置与列宽同步变化，
+/// 在滚动容器里也不会被 flex 压缩。guide=true（模板编辑预览）时画
+/// 蓝色虚线内容区标尺，边距改动一眼可见；正式纸面不画。
+fn paper_shell(geom: &PaperGeom, guide: bool,
+               inner: gpui::Div) -> gpui::AnyElement {
+    let mut outer = div().relative().flex_none()
+        .w(px(geom.page_w())).min_h(px(geom.page_h()))
+        .bg(rgb(0xffffff)).shadow_md()
+        .pl(px(geom.mm(geom.margin_l))).pr(px(geom.mm(geom.margin_r)))
+        .pt(px(geom.mm(geom.margin_t))).pb(px(geom.mm(geom.margin_b)));
+    if guide {
+        outer = outer.child(
+            div().absolute()
+                .left(px(geom.mm(geom.margin_l)))
+                .top(px(geom.mm(geom.margin_t)))
+                .w(px(geom.content_w())).h(px(geom.content_h()))
+                .border_1().border_dashed().border_color(rgb(0x2563eb)));
+    }
+    // 内层显式内容宽（页宽-左右边距）+ 最小内容高，列宽合计与之对齐；
+    // 内容超一页时外框随之长高可滚动（同旧行为）。
+    outer.child(div().flex_none().w(px(geom.content_w()))
+        .min_h(px(geom.content_h())).flex().flex_col().child(inner))
+        .into_any_element()
 }
 
 /// BOM 纸面 logo：运行时读 exe 同目录 logo.png（交付 zip 内附，不进公开仓库）。
@@ -367,16 +398,36 @@ fn load_data() -> Data {
             s(v, "batch_no"), qty(v, "actual_qty"), qty(v, "qty_after_transaction"), s(v, "voucher_no"),
         ], false)).collect()),
     });
-    // 设备
-    d.modules[9] = Some(Module {
-        title: "设备管理",
-        cols: vec![("设备编号", 130.), ("设备名称", 280.), ("类别", 110.), ("型号", 180.), ("状态", 90.), ("责任人", 110.), ("下次校准/保养", 140.)],
-        rows: Rc::new(all["equipment"].iter().map(|v| {
-            let next = if s(v, "kind") == "检验设备" { s(v, "next_calibration") } else { s(v, "next_maint") };
-            row_key(vec![s(v, "code"), s(v, "name"), s(v, "kind"), s(v, "model"), s(v, "status"),
-                s(v, "responsible"), next], s(v, "status") != "在用", s(v, "id"))
-        }).collect()),
-    });
+    // 设备：按类别分「生产设备 / 检验设备」双标签（各自计数/搜索/导出）
+    let equip_cols = vec![("设备编号", 130.), ("设备名称", 280.), ("类别", 110.),
+        ("型号", 180.), ("状态", 90.), ("责任人", 110.), ("下次校准/保养", 140.)];
+    let equip_row = |v: &Value| {
+        let next = if s(v, "kind") == "检验设备" {
+            s(v, "next_calibration")
+        } else {
+            s(v, "next_maint")
+        };
+        row_key(vec![s(v, "code"), s(v, "name"), s(v, "kind"), s(v, "model"),
+            s(v, "status"), s(v, "responsible"), next],
+            s(v, "status") != "在用", s(v, "id"))
+    };
+    d.equip = vec![
+        Module {
+            title: "生产设备",
+            cols: equip_cols.clone(),
+            rows: Rc::new(all["equipment"].iter()
+                .filter(|v| s(v, "kind") != "检验设备")
+                .map(&equip_row).collect()),
+        },
+        Module {
+            title: "检验设备",
+            cols: equip_cols,
+            rows: Rc::new(all["equipment"].iter()
+                .filter(|v| s(v, "kind") == "检验设备")
+                .map(&equip_row).collect()),
+        },
+    ];
+    d.modules[9] = d.equip.first().cloned();
     // 基础信息：人员 / 客户
     d.basic = vec![
         Module {
@@ -505,6 +556,7 @@ struct Erp {
     operator: String,
     nav: usize,
     basic_tab: usize,
+    equip_tab: usize,
     name_input: String,
     password_input: String,
     search: String,
@@ -527,6 +579,7 @@ impl Erp {
             operator: String::new(),
             nav: 0,
             basic_tab: 0,
+            equip_tab: 0,
             name_input: String::new(),
             password_input: String::new(),
             search: String::new(),
@@ -576,6 +629,8 @@ impl Erp {
     fn current_module(&self) -> Option<&Module> {
         if self.nav == 10 {
             self.data.basic.get(self.basic_tab)
+        } else if self.nav == 9 {
+            self.data.equip.get(self.equip_tab)
         } else {
             self.data.modules.get(self.nav).and_then(|m| m.as_ref())
         }
@@ -1078,7 +1133,9 @@ impl Erp {
             _ => vec![ // equipment
                 ff("code", "设备编号 *", g("code")),
                 ff("name", "设备名称 *", g("name")),
-                ffo("kind", "类别", if g("kind").is_empty() { "生产设备".into() } else { g("kind") },
+                ffo("kind", "类别", if g("kind").is_empty() {
+                        if self.equip_tab == 1 { "检验设备".into() } else { "生产设备".into() }
+                    } else { g("kind") },
                     vec!["生产设备".into(), "检验设备".into()]),
                 ff("model", "型号", g("model")),
                 ff("manufacturer", "制造商", g("manufacturer")),
@@ -1952,7 +2009,7 @@ impl Erp {
                     .flex_col()
                     .gap_4()
                     .child(div().text_2xl().font_weight(gpui::FontWeight::BOLD).child("荃鼎制造库存 ERP"))
-                    .child(div().text_sm().text_color(rgb(0x5b6b7f)).child("Rust + GPUI 原生版 v0.8.1"))
+                    .child(div().text_sm().text_color(rgb(0x5b6b7f)).child("Rust + GPUI 原生版 v0.8.2"))
                     .child(self.input_box(Field::Name, "姓名", &self.name_input.clone(), "输入姓名", cx))
                     .child(self.input_box(Field::Password, "登录密码", &self.password_input.clone(), "输入密码", cx))
                     .when(!self.message.is_empty(), |d| {
@@ -2010,7 +2067,8 @@ impl Erp {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .child(div().text_xl().font_weight(gpui::FontWeight::BOLD).child(module.title))
+                    .child(div().text_xl().font_weight(gpui::FontWeight::BOLD).child(
+                        if self.nav == 9 { "设备管理" } else { module.title }))
                     .child(div().text_sm().text_color(rgb(0x5b6b7f)).child(format!(
                         "共 {total} 条{}",
                         if self.nav == 6 { " · 点行看明细/冲销" }
@@ -2117,6 +2175,38 @@ impl Erp {
                 })),
             );
         }
+        if self.nav == 9 {
+            let counts: Vec<usize> = self.data.equip.iter()
+                .map(|m| m.rows.len()).collect();
+            root = root.child(
+                div().flex().gap_2().children(
+                    ["生产设备", "检验设备"].iter().enumerate().map(|(i, name)| {
+                        let label = format!("{name}（{}）",
+                            counts.get(i).copied().unwrap_or(0));
+                        div()
+                            .id(SharedString::from(format!("equip-tab-{i}")))
+                            .px_4().py_1().rounded_md().cursor_pointer()
+                            .bg(if self.equip_tab == i {
+                                rgb(0x2563eb)
+                            } else {
+                                rgb(0xe8eef7)
+                            })
+                            .text_color(if self.equip_tab == i {
+                                rgb(0xffffff)
+                            } else {
+                                rgb(0x17233a)
+                            })
+                            .child(label)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.equip_tab = i;
+                                this.search.clear();
+                                this.refilter();
+                                window.focus(&this.focus, cx);
+                                cx.notify();
+                            }))
+                    })),
+            );
+        }
         root.child(self.input_box(Field::Search, "搜索", &self.search.clone(), "输入关键词即时过滤（支持中文）", cx))
             .child(
                 div()
@@ -2132,7 +2222,7 @@ impl Erp {
             )
             .child(
                 uniform_list(
-                    SharedString::from(format!("list-{}-{}", self.nav, self.basic_tab)),
+                    SharedString::from(format!("list-{}-{}-{}", self.nav, self.basic_tab, self.equip_tab)),
                     total,
                     move |range, _window, _cx| {
                         range
@@ -3488,8 +3578,11 @@ impl Erp {
         let rows = bom_paper_rows(&self.data.raw, bom);
         let date = s(bom, "created_at").chars().take(10).collect::<String>().replace('-', "/");
         let version = fnum(bom, "version") as i64;
+        let pad_x = tpl_param(&tpl, "pad_x", 6.0, 0.0, 24.0) as f32 * z;
+        let lh = tpl_param(&tpl, "line_height", 1.5, 1.0, 3.0) as f32;
         let cell = |text: String, w: f32, center: bool| {
-            let mut d = div().w(px(w)).flex_none().h_full().px(px(8. * z))
+            let mut d = div().w(px(w)).flex_none().h_full().px(px(pad_x))
+                .line_height(px(13. * z * lh))
                 .flex().items_center().border_r_1().border_color(rgb(0x9aa5b1))
                 .whitespace_nowrap().overflow_hidden().text_ellipsis();
             if center {
@@ -3512,10 +3605,7 @@ impl Erp {
                 .into_any_element(),
         };
         let cw = geom.content_w();
-        let mut paper = div().w(px(geom.page_w())).min_h(px(geom.page_h()))
-            .flex_none().bg(rgb(0xffffff)).shadow_md()
-            .pl(px(geom.mm(geom.margin_l))).pr(px(geom.mm(geom.margin_r)))
-            .pt(px(geom.mm(geom.margin_t))).pb(px(geom.mm(geom.margin_b)))
+        let mut paper = div().flex_1().w(px(cw))
             .flex().flex_col().text_color(rgb(0x111111))
             .child(div().flex().items_center().gap(px(12. * z))
                 .child(logo_el)
@@ -3577,7 +3667,7 @@ impl Erp {
                 .child(div().w(px(cw * 0.21)).flex_none())
                 .child(div().child("第 1 页 / 共 1 页"))
                 .child(div().child(format!("表单编号：{form_no}"))));
-        paper.into_any_element()
+        paper_shell(&geom, tpl_override.is_some(), paper)
     }
 
     /// BOM 页上下两栏：上产品清单（一产品只列现行版，旧版历史版本切换），下纸面。
@@ -5342,9 +5432,13 @@ impl Erp {
             }
         };
         let fs = px(13.33 * z); // 10 号字（随缩放档）
+        let pad_x = tpl_param(&tpl, "pad_x", 6.0, 0.0, 24.0) as f32 * z;
+        let pad_y = tpl_param(&tpl, "pad_y", 4.0, 0.0, 20.0) as f32 * z;
+        let lh = tpl_param(&tpl, "line_height", 1.5, 1.0, 3.0) as f32;
         let cell = |text: String, w: f32, center: bool, h: f32| {
             let mut d = div().w(px(w)).flex_none().h(px(h))
-                .px(px(8. * z)).py(px(4. * z))
+                .px(px(pad_x)).py(px(pad_y))
+                .line_height(px(13.33 * z * lh))
                 .flex().items_center().border_r_1().border_color(rgb(0x333333))
                 .whitespace_normal().overflow_hidden();
             if center {
@@ -5353,10 +5447,7 @@ impl Erp {
             d.child(text)
         };
         let total_w: f32 = cols.iter().map(|c| c.2).sum();
-        let mut paper = div().w(px(geom.page_w())).min_h(px(geom.page_h()))
-            .flex_none().bg(rgb(0xffffff)).shadow_md()
-            .pl(px(geom.mm(geom.margin_l))).pr(px(geom.mm(geom.margin_r)))
-            .pt(px(geom.mm(geom.margin_t))).pb(px(geom.mm(geom.margin_b)))
+        let mut paper = div().flex_1().w(px(geom.content_w()))
             .flex().flex_col().text_color(rgb(0x111111))
             .text_size(fs)
             .child(div().flex().justify_center()
@@ -5460,7 +5551,7 @@ impl Erp {
             .child(div().flex().justify_between().pt(px(24. * z))
             .child(div().child(company))
             .child(div().child(format!("表单编号：{form_no}"))));
-        paper.into_any_element()
+        paper_shell(&geom, tpl_override.is_some(), paper)
     }
 
     /// 生产通知单页上下两栏：上清单、下纸面 + 生产执行（工单）+ 全部工单。
@@ -7633,7 +7724,7 @@ impl Render for Erp {
                 "操作人：{}",
                 if self.operator.is_empty() { "（未设密码）" } else { &self.operator }
             )))
-            .child(div().px_2().text_xs().text_color(rgb(0x8fa6c4)).child("GPUI v0.8.1 输入/下拉修复"));
+            .child(div().px_2().text_xs().text_color(rgb(0x8fa6c4)).child("GPUI v0.8.2 页边距修复"));
         let content = match nav {
             0 => self.render_dashboard(cx).into_any_element(),
             4 => self.render_boms(cx),
