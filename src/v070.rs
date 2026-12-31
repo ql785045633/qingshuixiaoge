@@ -3721,21 +3721,20 @@ impl Erp {
         bar = bar.child(div().flex().items_end().gap_2().flex_wrap()
             .child(div().font_weight(gpui::FontWeight::BOLD).child("② 页面"))
             .child(div().flex().flex_col().gap_1()
-                .child(div().text_sm().text_color(rgb(0x5b6b7f)).child("页面大小（点选切换）"))
+                .child(div().text_sm().text_color(rgb(0x5b6b7f)).child("页面大小（下拉选择）"))
                 .child(self.bom_btn("tpl-page-size".into(),
                     format!("{} ▾", s(&work, "page_size")), 0xe8eef7, 0x17233a)
                     .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(w) = &mut this.tpl_work {
-                            let cur = s(w, "page_size");
-                            let pos = PAGE_SIZES.iter()
-                                .position(|(n, _, _)| *n == cur).unwrap_or(0);
-                            let next = PAGE_SIZES[(pos + 1) % PAGE_SIZES.len()].0;
-                            if let Some(o) = w.as_object_mut() {
-                                o.insert("page_size".into(),
-                                         Value::String(next.into()));
-                            }
-                        }
-                        cx.notify();
+                    let options = PAGE_SIZES.iter()
+                                            .map(|(n, _, _)| (n.to_string(), n.to_string())).collect();
+                                        this.open_dropdown("选择页面大小", options, |this, v| {
+                                            if let Some(w) = &mut this.tpl_work {
+                                                if let Some(o) = w.as_object_mut() {
+                                                    o.insert("page_size".into(), Value::String(v));
+                                                }
+                                            }
+                                        });
+                    cx.notify();
                     }))))
             .child(inp(self, 3, "正文字号px", 80., cx))
             .child(inp(self, 4, "行高px", 80., cx))
@@ -3828,7 +3827,7 @@ impl Erp {
                 "数据库：{}（与 Go 版共用，保存前自动备份到 backup/，检测到 Go 版改动先刷新不覆盖）",
                 self.data.db_path)))
             .child(div().text_color(rgb(0x5b6b7f)).child(
-                "GPUI 版 v0.8.0：全模块可写，表单模板编辑、通知单/BOM Excel 导出与 PDF 打印（export/ 目录，PDF 调用系统阅读器打开打印）、CSV 导入导出、备份恢复、仪表台预警、预置补齐。"));
+                "GPUI 版 v0.8.1：全模块可写，表单模板编辑、通知单/BOM Excel 导出与 PDF 打印（export/ 目录，PDF 调用系统阅读器打开打印）、CSV 导入导出、备份恢复、仪表台预警、预置补齐。"));
         if !self.notice.is_empty() {
             root = root.child(div().text_sm().text_color(rgb(0x166534))
                 .child(self.notice.clone()));

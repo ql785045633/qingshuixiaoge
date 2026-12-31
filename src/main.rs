@@ -1,4 +1,4 @@
-// 荃鼎制造库存 ERP — Rust + GPUI 原生版 v0.8.0（补齐批 B：logo/独立工单/纸面 mm 缩放/导出目录/种子引导）
+// 荃鼎制造库存 ERP — Rust + GPUI 原生版 v0.8.1（补齐批 B：logo/独立工单/纸面 mm 缩放/导出目录/种子引导）
 // 与 Go 版共用 qd_erp.db（每集合一张表 k/v JSON 行）。
 // v0.6.0：主数据/批次/库存单据/BOM 可写 + 生产通知单/工单全流程（照 Go 版，台账只追加）。
 // v0.8.0：四张表单模板上下两栏编辑（参数锁定）、通知单/BOM Excel 导出与 PDF 打印、
@@ -511,8 +511,11 @@ struct Erp {
     filtered: Rc<Vec<usize>>,
     focus_field: Field,
     focus: FocusHandle,
+    input_focus: FocusHandle,
+    last_direct: Option<(String, std::time::Instant)>,
     marked_range: Option<Range<usize>>,
     message: String,
+    dropdown: Option<(String, Vec<(String, String)>, Rc<dyn Fn(&mut Erp, String)>)>,
 }
 
 impl Erp {
@@ -530,8 +533,11 @@ impl Erp {
             filtered: Rc::new(Vec::new()),
             focus_field: Field::Name,
             focus: cx.focus_handle(),
+            input_focus: cx.focus_handle(),
+            last_direct: None,
             marked_range: None,
             message: if data.error.is_empty() { startup_note.clone() } else { data.error.clone() },
+            dropdown: None,
             form: None,
             se_form: None,
             se_detail: None,
@@ -807,9 +813,70 @@ impl Erp {
                     Field::WoNewLine(i, k) => Field::WoNewLine(i, (k + 1).min(2)),
                 };
             }
-            _ => {}
+            "delete" => {
+                if self.marked_range.is_none() {
+                    self.field_text().pop();
+                    self.after_text_change();
+                }
+            }
+            _ => {
+                // 键盘字符直输兜底：Windows 上 IME handler 未触发时也能输入；
+                // 组字中（marked）不直输，交给 IME 提交，避免拼音字母双写。
+                if self.marked_range.is_none()
+                    && !ev.keystroke.modifiers.control
+                    && !ev.keystroke.modifiers.alt
+                    && !ev.keystroke.modifiers.platform {
+                    if let Some(ch) = &ev.keystroke.key_char {
+                        if !ch.is_empty() && ch.chars().all(|c| !c.is_control()) {
+                            self.field_text().push_str(ch);
+                            self.last_direct = Some((ch.clone(), std::time::Instant::now()));
+                            self.after_text_change();
+                        }
+                    }
+                }
+            }
         }
         cx.notify();
+    }
+
+
+    fn open_dropdown(&mut self, title: &str, options: Vec<(String, String)>,
+                     on_pick: impl Fn(&mut Erp, String) + 'static) {
+        self.dropdown = Some((title.to_string(), options, Rc::new(on_pick)));
+    }
+    fn render_dropdown(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let (title, options, on_pick) = self.dropdown.clone()?;
+        let mut panel = div().w(px(420.)).max_h(px(520.)).p_4().rounded_lg()
+            .bg(rgb(0xffffff)).shadow_lg().flex().flex_col().gap_2()
+            .child(div().text_lg().font_weight(gpui::FontWeight::BOLD).child(title))
+            .child(div().text_sm().text_color(rgb(0x5b6b7f)).child("点选一项"));
+        let mut list = div().id("dropdown-list").flex().flex_col().gap_1()
+            .max_h(px(420.)).overflow_y_scroll();
+        for (j, (value, label)) in options.iter().enumerate() {
+            let v = value.clone();
+            let cb = on_pick.clone();
+            list = list.child(div()
+                .id(SharedString::from(format!("dropdown-opt-{j}")))
+                .px_3().py_2().rounded_md().cursor_pointer().text_sm()
+                .bg(rgb(0xf7fafc)).hover(|d| d.bg(rgb(0xeef4ff)))
+                .child(if label.is_empty() { "（空）".to_string() } else { label.clone() })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.dropdown = None;
+                    cb(this, v.clone());
+                    window.focus(&this.focus, cx);
+                    cx.notify();
+                })));
+        }
+        panel = panel.child(list)
+            .child(div().id("dropdown-cancel").px_4().py_2().rounded_md()
+                .bg(rgb(0xe8eef7)).cursor_pointer().text_sm().child("取消")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.dropdown = None;
+                    window.focus(&this.focus, cx);
+                    cx.notify();
+                })));
+        Some(div().absolute().inset_0().bg(gpui::rgba(0x0f1c2e88))
+            .flex().items_center().justify_center().child(panel).into_any_element())
     }
 
     fn input_box(&self, field: Field, label: &str, value: &str, placeholder: &str, cx: &mut Context<Self>) -> impl IntoElement {
@@ -818,11 +885,14 @@ impl Erp {
             placeholder.to_string()
         } else if field == Field::Password {
             "•".repeat(value.chars().count())
+        } else if active {
+            format!("{value}|")
         } else {
             value.to_string()
         };
         let entity: Entity<Self> = cx.entity();
-        let focus = self.focus.clone();
+        let focus = self.input_focus.clone();
+        let track = self.input_focus.clone();
         div()
             .flex()
             .flex_col()
@@ -831,6 +901,7 @@ impl Erp {
             .child(
                 div()
                     .id(SharedString::from(format!("input-{label}-{field:?}")))
+                    .when(active, |d| d.track_focus(&track))
                     .relative()
                     .h(px(38.))
                     .px_3()
@@ -861,7 +932,7 @@ impl Erp {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.focus_field = field;
                         this.marked_range = None;
-                        window.focus(&this.focus, cx);
+                        window.focus(&this.input_focus, cx);
                         cx.notify();
                     })),
             )
@@ -1393,11 +1464,13 @@ impl Erp {
 
     fn se_input(&self, field: Field, value: &str, placeholder: &str, w: f32, cx: &mut Context<Self>) -> gpui::AnyElement {
         let active = self.focus_field == field;
-        let shown = if value.is_empty() { placeholder.to_string() } else { value.to_string() };
+        let shown = if value.is_empty() { placeholder.to_string() } else if active { format!("{value}|") } else { value.to_string() };
         let entity: Entity<Self> = cx.entity();
-        let focus = self.focus.clone();
+        let focus = self.input_focus.clone();
+        let track = self.input_focus.clone();
         div()
-            .id(SharedString::from(format!("se-in-{value}-{placeholder}-{w}")))
+            .id(SharedString::from(format!("se-in-{field:?}")))
+            .when(active, |d| d.track_focus(&track))
             .relative().w(px(w)).flex_none().h(px(32.)).px_2()
             .flex().items_center().rounded_md().border_1()
             .border_color(if active { rgb(0x2563eb) } else { rgb(0xd4dce6) })
@@ -1412,7 +1485,7 @@ impl Erp {
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.focus_field = field;
                 this.marked_range = None;
-                window.focus(&this.focus, cx);
+                window.focus(&this.input_focus, cx);
                 cx.notify();
             }))
             .into_any_element()
@@ -1426,7 +1499,7 @@ impl Erp {
         let items: Vec<Value> = self.data.raw.get("items").cloned().unwrap_or_default();
         let batches: Vec<Value> = self.data.raw.get("batches").cloned().unwrap_or_default();
         let mut panel = div()
-            .w(px(1020.)).max_h(px(760.)).p_5().rounded_lg().bg(rgb(0xffffff)).shadow_lg()
+            .w_full().max_w(px(1020.)).mx_4().max_h(px(760.)).p_5().rounded_lg().bg(rgb(0xffffff)).shadow_lg()
             .flex().flex_col().gap_3().overflow_hidden()
             .child(div().text_lg().font_weight(gpui::FontWeight::BOLD)
                 .child(format!("{}单（提交后不可改，错了冲销）", purpose_cn(&form.purpose))))
@@ -1448,7 +1521,7 @@ impl Erp {
             .when(!issue, |d| d.child(div().w(px(120.)).flex_none().child("目标仓库")))
             .child(div().w(px(150.)).flex_none().child(if receipt { "批号(可空)" } else { "批次(空=FEFO)" }))
             .when(receipt, |d| d.child(div().w(px(120.)).flex_none().child("到期日"))));
-        let mut lines_div = div().id("se-lines").flex().flex_col().gap_2()
+        let mut lines_div = div().id("se-lines").flex().flex_col().gap_2().overflow_x_scroll()
             .max_h(px(460.)).overflow_y_scroll();
         for (i, l) in form.lines.iter().enumerate() {
             let mut row = div().flex().gap_2().items_center()
@@ -1457,7 +1530,7 @@ impl Erp {
                 .child(self.se_input(Field::Se(i, 2), &l.qty, "数量", 80., cx))
                 .child(div().w(px(56.)).flex_none().text_sm().child(
                     if l.uom.is_empty() { "—".to_string() } else { l.uom.clone() }));
-            // 仓库点选循环
+            // 仓库下拉选择
             let wh_btn = |label: String, is_source: bool, cx: &mut Context<Self>| {
                 let whs = whs.clone();
                 div().id(SharedString::from(format!("se-wh-{i}-{is_source}")))
@@ -1467,15 +1540,15 @@ impl Erp {
                     .child(div().whitespace_nowrap().overflow_hidden().text_ellipsis()
                         .child(format!("{label} ▾")))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(f) = &mut this.se_form {
-                            if let Some(line) = f.lines.get_mut(i) {
-                                let cur = if is_source { &line.source } else { &line.target };
-                                let pos = whs.iter().position(|w| w == cur)
-                                    .map(|p| (p + 1) % whs.len().max(1)).unwrap_or(0);
-                                let next = whs.get(pos).cloned().unwrap_or_default();
-                                if is_source { line.source = next; } else { line.target = next; }
-                            }
-                        }
+                        let opts = whs.iter().map(|w| (w.clone(), w.clone())).collect();
+                        this.open_dropdown(if is_source { "选择源仓库" } else { "选择目标仓库" }, opts,
+                            move |this, v| {
+                                if let Some(f) = &mut this.se_form {
+                                    if let Some(line) = f.lines.get_mut(i) {
+                                        if is_source { line.source = v; } else { line.target = v; }
+                                    }
+                                }
+                            });
                         cx.notify();
                     }))
             };
@@ -1483,7 +1556,7 @@ impl Erp {
             if !issue { row = row.child(wh_btn(l.target.clone(), false, cx)); }
             row = row.child(self.se_input(Field::Se(i, 3), &l.batch,
                 if receipt { "批号" } else { "空=FEFO" }, 110., cx));
-            // 已有批次点选循环（该物料批次 + 空）
+            // 已有批次下拉选择（该物料批次 + 空）
             let mut batch_opts = vec![String::new()];
             for b in &batches {
                 if s(b, "item_code") == l.item_code && !l.item_code.is_empty() {
@@ -1495,13 +1568,13 @@ impl Erp {
                     .w(px(32.)).flex_none().h(px(32.)).flex().items_center().justify_center()
                     .rounded_md().bg(rgb(0xe8eef7)).cursor_pointer().child("▾")
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(f) = &mut this.se_form {
-                            if let Some(line) = f.lines.get_mut(i) {
-                                let pos = batch_opts.iter().position(|b| b == &line.batch)
-                                    .map(|p| (p + 1) % batch_opts.len()).unwrap_or(0);
-                                line.batch = batch_opts[pos].clone();
+                        let opts = batch_opts.iter().map(|b| (b.clone(),
+                            if b.is_empty() { "（空，FEFO）".into() } else { b.clone() })).collect();
+                        this.open_dropdown("选择批次", opts, move |this, v| {
+                            if let Some(f) = &mut this.se_form {
+                                if let Some(line) = f.lines.get_mut(i) { line.batch = v; }
                             }
-                        }
+                        });
                         cx.notify();
                     })));
             if receipt {
@@ -1614,7 +1687,7 @@ impl Erp {
             .and_then(|rows| rows.iter().find(|v| s(v, "code") == code).map(|v| s(v, "name")))
             .unwrap_or_default();
         let mut panel = div()
-            .w(px(900.)).max_h(px(740.)).p_5().rounded_lg().bg(rgb(0xffffff)).shadow_lg()
+            .w_full().max_w(px(900.)).mx_4().max_h(px(740.)).p_5().rounded_lg().bg(rgb(0xffffff)).shadow_lg()
             .flex().flex_col().gap_3().overflow_hidden()
             .child(div().text_lg().font_weight(gpui::FontWeight::BOLD).child(format!(
                 "{} · {} · {} · {}", id, purpose_cn(&s(&se, "purpose")),
@@ -1731,12 +1804,12 @@ impl Erp {
                                 .bg(rgb(0xf7fafc)).cursor_pointer()
                                 .child(if cur.is_empty() { "（空）点选".to_string() } else { format!("{cur} ▾") })
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(form) = &mut this.form {
-                                        let field = &mut form.fields[i];
-                                        let pos = opts.iter().position(|o| o == &field.value)
-                                            .map(|p| (p + 1) % opts.len()).unwrap_or(0);
-                                        field.value = opts[pos].clone();
-                                    }
+                                    let options = opts.iter().map(|o| (o.clone(), o.clone())).collect();
+                                    this.open_dropdown("请选择", options, move |this, v| {
+                                        if let Some(form) = &mut this.form {
+                                            form.fields[i].value = v;
+                                        }
+                                    });
                                     cx.notify();
                                 })),
                         ),
@@ -1849,7 +1922,7 @@ impl Erp {
                     .flex_col()
                     .gap_4()
                     .child(div().text_2xl().font_weight(gpui::FontWeight::BOLD).child("荃鼎制造库存 ERP"))
-                    .child(div().text_sm().text_color(rgb(0x5b6b7f)).child("Rust + GPUI 原生版 v0.8.0"))
+                    .child(div().text_sm().text_color(rgb(0x5b6b7f)).child("Rust + GPUI 原生版 v0.8.1"))
                     .child(self.input_box(Field::Name, "姓名", &self.name_input.clone(), "输入姓名", cx))
                     .child(self.input_box(Field::Password, "登录密码", &self.password_input.clone(), "输入密码", cx))
                     .when(!self.message.is_empty(), |d| {
@@ -2931,14 +3004,14 @@ impl Erp {
         let whs = self.usable_warehouses();
         let customers = self.distinct("customers", "name");
         let mut panel = div()
-            .w(px(1080.)).max_h(px(760.)).p_5().rounded_lg().bg(rgb(0xffffff)).shadow_lg()
+            .w_full().max_w(px(1080.)).mx_4().max_h(px(760.)).p_5().rounded_lg().bg(rgb(0xffffff)).shadow_lg()
             .flex().flex_col().gap_3().overflow_hidden()
             .child(div().text_lg().font_weight(gpui::FontWeight::BOLD).child(form.heading.clone()))
             .child(div().text_sm().text_color(rgb(0x5b6b7f)).child(format!(
                 "{} · 物料编码/名称输入片段即时筛选点选带出单位；每行可点「＋子件」给该物料单独建子件 BOM；用量可填分数如 1/25；同物料允许多行。",
                 form.status_text)));
         // 表头：产品双栏选料 / 产量基数 / 客户下拉 / 状态 / 现行版
-        let mut head = div().flex().gap_2().items_center()
+        let mut head = div().flex().gap_2().items_center().flex_wrap()
             .child(div().w(px(70.)).flex_none().text_sm().text_color(rgb(0x5b6b7f)).child("成品物料 *"));
         if form.locked_product {
             head = head
@@ -2966,14 +3039,10 @@ impl Erp {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let mut opts = vec![String::new()];
                     opts.extend(customers.clone());
-                    if let Some(f) = &mut this.bom_form {
-                        if !f.customer.is_empty() && !opts.contains(&f.customer) {
-                            opts.push(f.customer.clone());
-                        }
-                        let pos = opts.iter().position(|o| o == &f.customer)
-                            .map(|p| (p + 1) % opts.len()).unwrap_or(0);
-                        f.customer = opts[pos].clone();
-                    }
+                    let options = opts.iter().map(|o| (o.clone(), o.clone())).collect();
+                    this.open_dropdown("选择客户", options, |this, v| {
+                        if let Some(f) = &mut this.bom_form { f.customer = v; }
+                    });
                     cx.notify();
                 })))
             .child(self.bom_btn("bom-active".into(),
@@ -3016,7 +3085,7 @@ impl Erp {
             .child(div().w(px(64.)).flex_none().child("损耗%"))
             .child(div().w(px(118.)).flex_none().child("默认源仓库"))
             .child(div().w(px(140.)).flex_none().child("备注")));
-        let mut lines_div = div().id("bom-lines").flex().flex_col().gap_2()
+        let mut lines_div = div().id("bom-lines").flex().flex_col().gap_2().overflow_x_scroll()
             .max_h(px(400.)).overflow_y_scroll();
         for (i, l) in form.lines.iter().enumerate() {
             let sub_count = if l.item_code.is_empty() {
@@ -3049,13 +3118,15 @@ impl Erp {
                     .child(div().whitespace_nowrap().overflow_hidden().text_ellipsis()
                         .child(format!("{wh_label} ▾")))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(f) = &mut this.bom_form {
-                            if let Some(line) = f.lines.get_mut(i) {
-                                let pos = wh_opts.iter().position(|w| w == &line.source_warehouse)
-                                    .map(|p| (p + 1) % wh_opts.len()).unwrap_or(0);
-                                line.source_warehouse = wh_opts[pos].clone();
+                        let options = wh_opts.iter().map(|w| (w.clone(),
+                            if w.is_empty() { "（工单源仓库）".into() } else { w.clone() })).collect();
+                        this.open_dropdown("选择默认源仓库", options, move |this, v| {
+                            if let Some(f) = &mut this.bom_form {
+                                if let Some(line) = f.lines.get_mut(i) {
+                                    line.source_warehouse = v;
+                                }
                             }
-                        }
+                        });
                         cx.notify();
                     })))
                 .child(self.se_input(Field::BomLine(i, 4), &l.remark, "备注", 140., cx))
@@ -3227,7 +3298,7 @@ impl Erp {
             t
         };
         let panel = div()
-            .w(px(960.)).max_h(px(740.)).p_5().rounded_lg().bg(rgb(0xffffff)).shadow_lg()
+            .w_full().max_w(px(960.)).mx_4().max_h(px(740.)).p_5().rounded_lg().bg(rgb(0xffffff)).shadow_lg()
             .flex().flex_col().gap_3().overflow_hidden()
             .child(div().text_lg().font_weight(gpui::FontWeight::BOLD)
                 .child(format!("{id} 展开需求")))
@@ -3595,17 +3666,21 @@ impl Erp {
                         div().px_2().py_1().rounded_md().text_sm().bg(rgb(0xdbeafe)).child("现行版")))
                     .when(!fbool(&bom, "is_active"), |d| d.child(
                         div().px_2().py_1().rounded_md().text_sm().bg(rgb(0xfee2e2)).child("已停用")));
-                // 历史版本切换（点选循环）
-                let ver_ids: Vec<String> = versions.iter().map(|b| s(b, "id")).collect();
+                // 历史版本下拉选择
+                let ver_ids: Vec<(String, String)> = versions.iter().map(|b| {
+                    let st = s(b, "status");
+                    (s(b, "id"), format!("v{}.0（{}）{}",
+                        fnum(b, "version") as i64,
+                        if st.is_empty() { "草稿".into() } else { st },
+                        if fbool(b, "is_default") { " 现行版" } else { "" }))
+                }).collect();
                 bar = bar.child(self.bom_btn("bom-history".into(),
                     format!("历史版本 v{version}.0（{status}）▾"), 0xe8eef7, 0x17233a)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if !ver_ids.is_empty() {
-                            let pos = ver_ids.iter().position(|v| v == &this.bom_sel_id)
-                                .map(|p| (p + 1) % ver_ids.len()).unwrap_or(0);
-                            this.bom_sel_id = ver_ids[pos].clone();
+                        this.open_dropdown("选择历史版本", ver_ids.clone(), |this, v| {
+                            this.bom_sel_id = v;
                             this.bom_confirm.clear();
-                        }
+                        });
                         cx.notify();
                     })));
                 let id_edit = id.clone();
@@ -5124,7 +5199,7 @@ impl Erp {
             Ok(msg) => self.wo_action_persist(raw, counters, msg),
         }
     }
-    /// 点选循环按钮（仓库/人员/选项）：点一下切下一个，同 BOM 表单口径。
+    /// 下拉按钮：点开真下拉列表点选（open_dropdown）。
     fn cycle_btn(&self, id: String, label: String, w: f32) -> gpui::Stateful<gpui::Div> {
         div().id(SharedString::from(id)).w(px(w)).flex_none().h(px(32.)).px_2()
             .flex().items_center().rounded_md().border_1()
@@ -5657,12 +5732,12 @@ impl Erp {
         let cust_info = rows_of(&self.data.raw, "customers").iter()
             .find(|v| s(v, "name") == form.customer.trim()).cloned();
         let mut panel = div()
-            .w(px(1140.)).max_h(px(780.)).p_5().rounded_lg().bg(rgb(0xffffff)).shadow_lg()
+            .w_full().max_w(px(1140.)).mx_4().max_h(px(780.)).p_5().rounded_lg().bg(rgb(0xffffff)).shadow_lg()
             .flex().flex_col().gap_3().overflow_hidden()
             .child(div().text_lg().font_weight(gpui::FontWeight::BOLD).child(
                 if form.edit_id.is_some() { "修改生产通知单" } else { "新建生产通知单" }))
             .child(div().text_sm().text_color(rgb(0x5b6b7f)).child(
-                "能选就不打字：客户/业务员/制表/审核输入片段点选或点 ▾ 循环，选客户带出联系人/默认业务员/付款/发货/运费；产品编码/名称分两栏搜索；单号留空自动生成 QDW+日期+序号，订单号留空等于通知单号；已生成工单的行产品/数量锁定。"));
+                "能选就不打字：客户/业务员/制表/审核输入片段点选或点 ▾ 下拉选择，选客户带出联系人/默认业务员/付款/发货/运费；产品编码/名称分两栏搜索；单号留空自动生成 QDW+日期+序号，订单号留空等于通知单号；已生成工单的行产品/数量锁定。"));
         // 表头两行
         let head_label = |t: &str| div().w(px(64.)).flex_none().text_sm()
             .text_color(rgb(0x5b6b7f)).child(t.to_string());
@@ -5680,18 +5755,11 @@ impl Erp {
         let cust_opts = customers.clone();
         head1 = head1.child(self.cycle_btn("notice-customer-cycle".into(), "客户".into(), 76.)
             .on_click(cx.listener(move |this, _, _, cx| {
-                let mut next = String::new();
-                if let Some(f) = &mut this.notice_form {
-                    if !cust_opts.is_empty() {
-                        let pos = cust_opts.iter().position(|o| o == &f.customer)
-                            .map(|p| (p + 1) % cust_opts.len()).unwrap_or(0);
-                        f.customer = cust_opts[pos].clone();
-                        next = f.customer.clone();
-                    }
-                }
-                if !next.is_empty() {
-                    this.apply_customer_defaults(&next);
-                }
+                let options = cust_opts.iter().map(|o| (o.clone(), o.clone())).collect();
+                this.open_dropdown("选择客户", options, |this, v| {
+                    if let Some(f) = &mut this.notice_form { f.customer = v.clone(); }
+                    this.apply_customer_defaults(&v);
+                });
                 cx.notify();
             })));
         head1 = head1
@@ -5702,13 +5770,10 @@ impl Erp {
         let people1 = people.clone();
         head1 = head1.child(self.cycle_btn("notice-salesman-cycle".into(), "选".into(), 52.)
             .on_click(cx.listener(move |this, _, _, cx| {
-                if let Some(f) = &mut this.notice_form {
-                    if !people1.is_empty() {
-                        let pos = people1.iter().position(|o| o == &f.salesman)
-                            .map(|p| (p + 1) % people1.len()).unwrap_or(0);
-                        f.salesman = people1[pos].clone();
-                    }
-                }
+                let options = people1.iter().map(|o| (o.clone(), o.clone())).collect();
+                this.open_dropdown("选择业务员", options, |this, v| {
+                    if let Some(f) = &mut this.notice_form { f.salesman = v; }
+                });
                 cx.notify();
             })));
         panel = panel.child(head1);
@@ -5775,13 +5840,10 @@ impl Erp {
         let people2 = people.clone();
         head2 = head2.child(self.cycle_btn("notice-maker-cycle".into(), "选".into(), 52.)
             .on_click(cx.listener(move |this, _, _, cx| {
-                if let Some(f) = &mut this.notice_form {
-                    if !people2.is_empty() {
-                        let pos = people2.iter().position(|o| o == &f.maker)
-                            .map(|p| (p + 1) % people2.len()).unwrap_or(0);
-                        f.maker = people2[pos].clone();
-                    }
-                }
+                let options = people2.iter().map(|o| (o.clone(), o.clone())).collect();
+                this.open_dropdown("选择制表人", options, |this, v| {
+                    if let Some(f) = &mut this.notice_form { f.maker = v; }
+                });
                 cx.notify();
             })));
         head2 = head2
@@ -5790,13 +5852,10 @@ impl Erp {
         let people3 = people.clone();
         head2 = head2.child(self.cycle_btn("notice-auditor-cycle".into(), "选".into(), 52.)
             .on_click(cx.listener(move |this, _, _, cx| {
-                if let Some(f) = &mut this.notice_form {
-                    if !people3.is_empty() {
-                        let pos = people3.iter().position(|o| o == &f.auditor)
-                            .map(|p| (p + 1) % people3.len()).unwrap_or(0);
-                        f.auditor = people3[pos].clone();
-                    }
-                }
+                let options = people3.iter().map(|o| (o.clone(), o.clone())).collect();
+                this.open_dropdown("选择审核人", options, |this, v| {
+                    if let Some(f) = &mut this.notice_form { f.auditor = v; }
+                });
                 cx.notify();
             })));
         head2 = head2
@@ -5827,7 +5886,7 @@ impl Erp {
             .child(div().w(px(58.)).flex_none().child("单位"))
             .child(div().w(px(108.)).flex_none().child("订单交期"))
             .child(div().w(px(110.)).flex_none().child("备注")));
-        // 历史凝胶/基材（下拉循环）
+        // 历史凝胶/基材（下拉选择）
         let mut gels = vec!["低电阻凝胶".to_string(), "导电凝胶".into(), "水凝胶".into()];
         let mut subs = vec!["白色泡棉".to_string(), "无纺布".into(), "PE膜".into(), "铝箔".into()];
         for n in rows_of(&self.data.raw, "notices") {
@@ -5839,7 +5898,7 @@ impl Erp {
                 }
             }
         }
-        let mut lines_div = div().id("notice-lines").flex().flex_col().gap_2()
+        let mut lines_div = div().id("notice-lines").flex().flex_col().gap_2().overflow_x_scroll()
             .max_h(px(300.)).overflow_y_scroll();
         for (i, l) in form.lines.iter().enumerate() {
             let locked = !l.locked_wo.is_empty();
@@ -5861,26 +5920,24 @@ impl Erp {
             let gels_i = gels.clone();
             row = row.child(self.cycle_btn(format!("notice-gel-{i}"), "▾".into(), 22.)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(f) = &mut this.notice_form {
-                        if let Some(line) = f.lines.get_mut(i) {
-                            let pos = gels_i.iter().position(|o| o == &line.gel_spec)
-                                .map(|p| (p + 1) % gels_i.len()).unwrap_or(0);
-                            line.gel_spec = gels_i[pos].clone();
+                    let options = gels_i.iter().map(|o| (o.clone(), o.clone())).collect();
+                    this.open_dropdown("选择凝胶规格", options, move |this, v| {
+                        if let Some(f) = &mut this.notice_form {
+                            if let Some(line) = f.lines.get_mut(i) { line.gel_spec = v; }
                         }
-                    }
+                    });
                     cx.notify();
                 })));
             row = row.child(self.se_input(Field::NoticeLine(i, 4), &l.substrate, "基材", 70., cx));
             let subs_i = subs.clone();
             row = row.child(self.cycle_btn(format!("notice-sub-{i}"), "▾".into(), 22.)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(f) = &mut this.notice_form {
-                        if let Some(line) = f.lines.get_mut(i) {
-                            let pos = subs_i.iter().position(|o| o == &line.substrate)
-                                .map(|p| (p + 1) % subs_i.len()).unwrap_or(0);
-                            line.substrate = subs_i[pos].clone();
+                    let options = subs_i.iter().map(|o| (o.clone(), o.clone())).collect();
+                    this.open_dropdown("选择基材规格", options, move |this, v| {
+                        if let Some(f) = &mut this.notice_form {
+                            if let Some(line) = f.lines.get_mut(i) { line.substrate = v; }
                         }
-                    }
+                    });
                     cx.notify();
                 })));
             if locked {
@@ -5891,14 +5948,13 @@ impl Erp {
             let uom_label = if l.uom.is_empty() { "单位".to_string() } else { l.uom.clone() };
             row = row.child(self.cycle_btn(format!("notice-uom-{i}"), uom_label, 58.)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    let opts = ["片", "PCS", "个", "盒", "箱", "套", "卷", "米", "kg"];
-                    if let Some(f) = &mut this.notice_form {
-                        if let Some(line) = f.lines.get_mut(i) {
-                            let pos = opts.iter().position(|o| *o == line.uom)
-                                .map(|p| (p + 1) % opts.len()).unwrap_or(0);
-                            line.uom = opts[pos].into();
+                    let options = ["片", "PCS", "个", "盒", "箱", "套", "卷", "米", "kg"]
+                        .iter().map(|o| (o.to_string(), o.to_string())).collect();
+                    this.open_dropdown("选择单位", options, move |this, v| {
+                        if let Some(f) = &mut this.notice_form {
+                            if let Some(line) = f.lines.get_mut(i) { line.uom = v; }
                         }
-                    }
+                    });
                     cx.notify();
                 })));
             row = row
@@ -6071,7 +6127,7 @@ impl Erp {
             format!("BOM {}", form.bom_choice)
         };
         let mut panel = div()
-            .w(px(1040.)).max_h(px(780.)).p_5().rounded_lg().bg(rgb(0xffffff)).shadow_lg()
+            .w_full().max_w(px(1040.)).mx_4().max_h(px(780.)).p_5().rounded_lg().bg(rgb(0xffffff)).shadow_lg()
             .flex().flex_col().gap_3().overflow_hidden()
             .child(div().text_lg().font_weight(gpui::FontWeight::BOLD)
                 .child("独立新建工单（不经生产通知单）"))
@@ -6090,11 +6146,14 @@ impl Erp {
             .child(div().text_sm().text_color(rgb(0x5b6b7f)).child("BOM"))
             .child(self.cycle_btn("wo-new-bom".into(), bom_label, 300.)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(f) = &mut this.wo_new_form {
-                        let pos = bom_opts.iter().position(|o| o == &f.bom_choice)
-                            .map(|p| (p + 1) % bom_opts.len()).unwrap_or(0);
-                        f.bom_choice = bom_opts[pos].clone();
-                    }
+                    let options = bom_opts.iter().map(|o| (o.clone(), match o.as_str() {
+                        "" => "默认 BOM".into(),
+                        "NONE" => "不引用 BOM（需求手工添加）".into(),
+                        _ => format!("BOM {o}"),
+                    })).collect();
+                    this.open_dropdown("选择 BOM", options, |this, v| {
+                        if let Some(f) = &mut this.wo_new_form { f.bom_choice = v; }
+                    });
                     cx.notify();
                 }))));
         if let Some(matches) = self.picker_matches(Field::WoNewHead(0),
@@ -6130,18 +6189,16 @@ impl Erp {
                 .child(this.cycle_btn(format!("wo-new-wh-{which}"),
                     value.to_string(), 150.)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(f) = &mut this.wo_new_form {
-                            if !whs.is_empty() {
-                                let cur = match which {
-                                    0 => &mut f.source_warehouse,
-                                    1 => &mut f.wip_warehouse,
-                                    _ => &mut f.fg_warehouse,
-                                };
-                                let pos = whs.iter().position(|w| w == cur)
-                                    .map(|p| (p + 1) % whs.len()).unwrap_or(0);
-                                *cur = whs[pos].clone();
+                        let options = whs.iter().map(|w| (w.clone(), w.clone())).collect();
+                        this.open_dropdown("选择仓库", options, move |this, v| {
+                            if let Some(f) = &mut this.wo_new_form {
+                                match which {
+                                    0 => f.source_warehouse = v,
+                                    1 => f.wip_warehouse = v,
+                                    _ => f.fg_warehouse = v,
+                                }
                             }
-                        }
+                        });
                         cx.notify();
                     })))
         };
@@ -6192,7 +6249,7 @@ impl Erp {
                 .child("手工需求物料（可选）"))
             .child(div().text_sm().text_color(rgb(0x5b6b7f)).child(
                 "无 BOM 时在此添加；有 BOM 时为追加需求。空行跳过，不加物料可直接完工。")));
-        let mut lines_div = div().id("wo-new-lines").flex().flex_col().gap_2()
+        let mut lines_div = div().id("wo-new-lines").flex().flex_col().gap_2().overflow_x_scroll()
             .max_h(px(240.)).overflow_y_scroll();
         for (i, l) in form.lines.iter().enumerate() {
             let whs2 = whs.clone();
@@ -6207,16 +6264,12 @@ impl Erp {
                 .child(self.cycle_btn(format!("wo-new-line-wh-{i}"),
                     l.source_warehouse.clone(), 140.)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(f) = &mut this.wo_new_form {
-                            if let Some(line) = f.lines.get_mut(i) {
-                                if !whs2.is_empty() {
-                                    let pos = whs2.iter()
-                                        .position(|w| w == &line.source_warehouse)
-                                        .map(|p| (p + 1) % whs2.len()).unwrap_or(0);
-                                    line.source_warehouse = whs2[pos].clone();
-                                }
+                        let options = whs2.iter().map(|w| (w.clone(), w.clone())).collect();
+                        this.open_dropdown("选择源仓库", options, move |this, v| {
+                            if let Some(f) = &mut this.wo_new_form {
+                                if let Some(line) = f.lines.get_mut(i) { line.source_warehouse = v; }
                             }
-                        }
+                        });
                         cx.notify();
                     })))
                 .child(self.bom_btn(format!("wo-new-line-del-{i}"), "删行".into(),
@@ -6293,7 +6346,7 @@ impl Erp {
         let Some(form) = self.gen_form.clone() else { return div().into_any_element() };
         let whs = self.usable_warehouses();
         let mut panel = div()
-            .w(px(940.)).max_h(px(760.)).p_5().rounded_lg().bg(rgb(0xffffff)).shadow_lg()
+            .w_full().max_w(px(940.)).mx_4().max_h(px(760.)).p_5().rounded_lg().bg(rgb(0xffffff)).shadow_lg()
             .flex().flex_col().gap_3().overflow_hidden()
             .child(div().text_lg().font_weight(gpui::FontWeight::BOLD)
                 .child(format!("生成工单 · {}", form.notice_id)))
@@ -6307,18 +6360,16 @@ impl Erp {
                     .text_color(rgb(0x5b6b7f)).child(label.to_string()))
                 .child(this.cycle_btn(format!("gen-wh-{which}"), value.to_string(), 150.)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(f) = &mut this.gen_form {
-                            if !whs.is_empty() {
-                                let cur = match which {
-                                    0 => &mut f.source_warehouse,
-                                    1 => &mut f.wip_warehouse,
-                                    _ => &mut f.fg_warehouse,
-                                };
-                                let pos = whs.iter().position(|w| w == cur)
-                                    .map(|p| (p + 1) % whs.len()).unwrap_or(0);
-                                *cur = whs[pos].clone();
+                        let options = whs.iter().map(|w| (w.clone(), w.clone())).collect();
+                        this.open_dropdown("选择仓库", options, move |this, v| {
+                            if let Some(f) = &mut this.gen_form {
+                                match which {
+                                    0 => f.source_warehouse = v,
+                                    1 => f.wip_warehouse = v,
+                                    _ => f.fg_warehouse = v,
+                                }
                             }
-                        }
+                        });
                         cx.notify();
                     })))
         };
@@ -6357,7 +6408,7 @@ impl Erp {
                     }
                     cx.notify();
                 }))));
-        let mut lines_div = div().id("gen-lines").flex().flex_col().gap_2()
+        let mut lines_div = div().id("gen-lines").flex().flex_col().gap_2().overflow_x_scroll()
             .max_h(px(360.)).overflow_y_scroll();
         for (i, l) in form.lines.iter().enumerate() {
             let default_bom_id = default_bom(&self.data.raw, &l.item_code)
@@ -6384,13 +6435,16 @@ impl Erp {
                     .child(format!("{} {}", fmt_qty(l.qty), l.uom)))
                 .child(self.cycle_btn(format!("gen-bom-{i}"), choice_label, 260.)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(f) = &mut this.gen_form {
-                            if let Some(line) = f.lines.get_mut(i) {
-                                let pos = opts.iter().position(|o| o == &line.bom_choice)
-                                    .map(|p| (p + 1) % opts.len()).unwrap_or(0);
-                                line.bom_choice = opts[pos].clone();
+                        let options = opts.iter().map(|o| (o.clone(), match o.as_str() {
+                            "" => "默认 BOM".into(),
+                            "NONE" => "不引用 BOM（需求手工添加）".into(),
+                            _ => format!("BOM {o}"),
+                        })).collect();
+                        this.open_dropdown("选择 BOM", options, move |this, v| {
+                            if let Some(f) = &mut this.gen_form {
+                                if let Some(line) = f.lines.get_mut(i) { line.bom_choice = v; }
                             }
-                        }
+                        });
                         cx.notify();
                     }))));
         }
@@ -6428,7 +6482,7 @@ impl Erp {
         let open = ["Not Started", "In Process"].contains(&s(&w, "status").as_str());
         let allowed = self.has_perm("workorders");
         let mut panel = div()
-            .w(px(1020.)).max_h(px(780.)).p_5().rounded_lg().bg(rgb(0xffffff)).shadow_lg()
+            .w_full().max_w(px(1020.)).mx_4().max_h(px(780.)).p_5().rounded_lg().bg(rgb(0xffffff)).shadow_lg()
             .flex().flex_col().gap_3().overflow_hidden()
             .child(div().text_lg().font_weight(gpui::FontWeight::BOLD).child(format!(
                 "{} · {} · {}", wo_id, prod_name, status_cn(&s(&w, "status")))))
@@ -6610,14 +6664,10 @@ impl Erp {
                 add_row = add_row.child(self.cycle_btn("wo-add-wh".into(),
                     add.source_warehouse.clone(), 130.)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(a) = &mut this.wo_add {
-                            if !whs2.is_empty() {
-                                let pos = whs2.iter()
-                                    .position(|x| x == &a.source_warehouse)
-                                    .map(|p| (p + 1) % whs2.len()).unwrap_or(0);
-                                a.source_warehouse = whs2[pos].clone();
-                            }
-                        }
+                        let options = whs2.iter().map(|w| (w.clone(), w.clone())).collect();
+                        this.open_dropdown("选择源仓库", options, |this, v| {
+                            if let Some(a) = &mut this.wo_add { a.source_warehouse = v; }
+                        });
                         cx.notify();
                     })));
                 add_row = add_row.child(div().id("wo-add-submit").px_4().py_2()
@@ -7323,7 +7373,7 @@ struct FormField {
     key: &'static str,
     label: &'static str,
     value: String,
-    options: Vec<String>, // 非空=点选循环下拉
+    options: Vec<String>, // 非空=下拉列表点选
     is_bool: bool,
     is_password: bool,
 }
@@ -7407,6 +7457,15 @@ impl EntityInputHandler for Erp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 与键盘直输去重：同一字符 80ms 内 IME 又提交一次则跳过
+        if range.is_none() && self.marked_range.is_none() {
+            if let Some((ch, t)) = &self.last_direct {
+                if ch == text && t.elapsed() < std::time::Duration::from_millis(80) {
+                    self.last_direct = None;
+                    return;
+                }
+            }
+        }
         let cur = self.field_text().clone();
         let (start, end) = match range {
             Some(r) => (byte_from_utf16(&cur, r.start), byte_from_utf16(&cur, r.end)),
@@ -7527,7 +7586,7 @@ impl Render for Erp {
                 "操作人：{}",
                 if self.operator.is_empty() { "（未设密码）" } else { &self.operator }
             )))
-            .child(div().px_2().text_xs().text_color(rgb(0x8fa6c4)).child("GPUI v0.8.0 独立工单/纸面缩放"));
+            .child(div().px_2().text_xs().text_color(rgb(0x8fa6c4)).child("GPUI v0.8.1 输入/下拉修复"));
         let content = match nav {
             0 => self.render_dashboard().into_any_element(),
             4 => self.render_boms(cx),
@@ -7566,13 +7625,14 @@ impl Render for Erp {
                     .child(div().flex_1().h_full().p_5().child(content)),
             )
             .children(form_overlay)
+            .children(self.render_dropdown(cx))
             .into_any_element()
     }
 }
 
 fn main() {
     application().run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
+        let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
